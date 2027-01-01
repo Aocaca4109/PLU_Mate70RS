@@ -1,0 +1,9 @@
+*.o
+*.mod
+*.mod.c
+*.cmd
+*.symvers
+!ksu/build/Module.symvers
+*.order
+.work/
+build-out/
