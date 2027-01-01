@@ -38,7 +38,7 @@ echo   [5] 修复 su    修复 /data/adb 权限并安装 su
 echo   [6] 启动Zygisk 启动 Zygisk Next（重启 zygote）
 echo   [7] 启动LSPosed 启动 LSPosed（先起 lspd 再重启 zygote）
 echo   [8] 检查状态   查看 root / Zygisk / LSPosed 状态
-echo   [9] 配置管理器 安装 Manager 并替换 libksud.so
+echo   [9] 配置管理器 配置 KernelSU / FinaSU 管理器并替换 libksud.so
 echo   [0] 退出
 echo  ------------------------------------------------------------
 echo.
@@ -560,7 +560,7 @@ exit /b 0
 
 :step_manager
 echo.
-echo  [配置管理器] 安装 KernelSU Manager 并替换 libksud.so
+echo  [配置管理器] 配置 KernelSU / FinaSU 管理器并替换 libksud.so
 %ADB% shell "if [ -f %PKG%/patch_libksud.sh ] && [ -f %PKG%/libksud_launcher ] && [ -f %PKG%/ksud.real ]; then echo FILE_OK; else echo FILE_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
 findstr /C:"FILE_OK" "%TEMP%\plu_file.txt" >nul || goto manager_nofiles
 %ADB% shell "if [ -f /data/adb/su ]; then echo SU_OK; else echo SU_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1

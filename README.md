@@ -1,4 +1,4 @@
-# PLU-AL10 (Mate 70 RS) KernelSU 临时 Root 方案
+# PLU-AL10 (Mate 70 RS) KernelSU / FinaSU 临时 Root 方案
 
 > **作者**：Aocaca（酷安）
 > **免费声明**：本项目由 Aocaca 永久免费开源，**严禁任何形式的倒卖、付费打包与二次售卖**，请勿通过任何付费渠道购买本工具。
