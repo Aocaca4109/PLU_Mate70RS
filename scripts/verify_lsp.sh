@@ -35,6 +35,7 @@ if [ -n "$LOGF" ]; then
   #   BROKEN = 出现过 sent，但它之后又断了
   #   NOTYET = 还没出现过 sent（先失败后恢复是正常路径，只失败不算数）
   STATE=$(awk '
+    /starting server|system restarted/{sent=0; post=0; next}
     /sent service to bridge/{sent=1; post=0; next}
     /no response from bridge/{if(sent) post++}
     END{ if(sent && post==0) print "OK"; else if(sent) print "BROKEN"; else print "NOTYET" }' "$LOGF" 2>/dev/null)

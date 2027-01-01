@@ -34,7 +34,7 @@ for m in "$ZN" "$LSP"; do
     [ -e "$m/$f" ] && bad "$(basename $m)/$f 存在 -> Manager 里启用/重装该模块"
   done
 done
-[ -e "$ZN/.abort_msg" ] && bad "zygisksu/.abort_msg 存在" || ok "无 .abort_msg"
+[ -e /data/adb/zygisksu/.abort_msg ] && bad "/data/adb/zygisksu/.abort_msg 存在" || ok "无 .abort_msg"
 [ -s "$LSP/zn_modules.txt" ] && ok "zn_modules.txt 非空" || bad "zn_modules.txt 为空"
 
 [ -n "$(pidof zn-daemon)" ] && ok "zn-daemon 在跑" || bad "zn-daemon 不在"
@@ -46,6 +46,7 @@ LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
 if [ -n "$LOGF" ]; then
   # 顺序感知桥接判据（同 verify_lsp.sh）
   STATE=$(awk '
+    /starting server|system restarted/{sent=0; post=0; next}
     /sent service to bridge/{sent=1; post=0; next}
     /no response from bridge/{if(sent) post++}
     END{ if(sent && post==0) print "OK"; else if(sent) print "BROKEN"; else print "NOTYET" }' "$LOGF" 2>/dev/null)

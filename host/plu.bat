@@ -132,18 +132,57 @@ goto done
 
 :run_all
 set "FULL=1"
+set "DEV_UPTIME="
+for /f "tokens=1" %%A in ('call %ADB% shell cut -d. -f1 /proc/uptime 2^>nul') do set "DEV_UPTIME=%%A"
+if not defined DEV_UPTIME goto uptime_err
+echo %DEV_UPTIME%| findstr /R "^[0-9][0-9]*$" >nul || goto uptime_err
+if %DEV_UPTIME% LSS 150 goto uptime_low
+echo  开机时长：%DEV_UPTIME% 秒（已满 150 秒，允许执行）。
 echo.
 echo  ============================================================
 echo   开始完整流程，最多 7 步，请保持手机连接不要拔线。
 echo  ============================================================
+goto run_all_go
+:uptime_low
+set /a "UPTIME_WAIT=150 - %DEV_UPTIME%"
+echo.
+echo  ============================================================
+echo   [已拦截] 设备刚开机不久（当前已开机 %DEV_UPTIME% 秒，低于 150 秒）。
+echo   开机初期系统服务与内存状态尚不稳定，已拒绝执行完整流程。
+echo   请再等待约 %UPTIME_WAIT% 秒（开机满 150 秒以上）后再选 [1]。
+echo  ============================================================
+set "RC=1"
+goto done
+:uptime_err
+echo.
+echo  ============================================================
+echo   [已拦截] 无法读取设备开机时长（/proc/uptime），已拒绝执行完整流程。
+echo   请确认设备连接稳定后再试。
+echo  ============================================================
+set "RC=1"
+goto done
+:run_all_go
 call :step_adb
 call :check_dev
 if errorlevel 1 goto dev_lost
 if defined KSU_LIVE goto already_root
 goto full_root
 :already_root
-echo   kernelsu 已加载，跳过漏洞利用与加载。
+%ADB% shell "/data/adb/su -c id" > "%TEMP%\plu_su_chk.txt" 2>&1
+findstr /C:"uid=0" "%TEMP%\plu_su_chk.txt" >nul && goto already_full_ready
+echo   kernelsu 已加载但 /data/adb/su 未就绪，跳过漏洞与加载，继续恢复 su 与模块。
 goto after_root
+:already_full_ready
+echo.
+echo  ============================================================
+echo   [已拦截] 手机当前已处于完整 root 状态（kernelsu 与 su 均已就绪）。
+echo   未重复执行完整流程（避免无故重启 zygote 关闭前台应用）。
+echo   - 查看运行状态：请选 [8] 检查状态
+echo   - 拉起/重启模块：请选 [6] 启动Zygisk 或 [7] 启动LSPosed
+echo   - 配置管理器：请选 [9] 配置管理器
+echo   - 重头来过：请先硬重启手机后再选 [1]
+echo  ============================================================
+goto done
 
 :full_root
 call :step_push
@@ -151,12 +190,18 @@ if errorlevel 1 set "FAIL_STEP=2 传送文件"
 if errorlevel 1 goto step_fail
 call :check_dev
 if errorlevel 1 goto dev_lost
+call :probe_plu_daemon
+if defined PLU_DAEMON goto skip_exploit_to_load
 call :step_exploit
 if errorlevel 2 goto dev_lost
 if errorlevel 1 set "FAIL_STEP=3 运行漏洞程序"
 if errorlevel 1 goto step_fail
 call :check_dev
 if errorlevel 1 goto dev_lost
+goto do_step_load
+:skip_exploit_to_load
+echo   检测到 root 守护进程 (@plu_su) 已在运行，跳过第 3 步漏洞利用。
+:do_step_load
 call :step_load
 if errorlevel 1 set "FAIL_STEP=4 加载 kernelsu.ko"
 if errorlevel 1 goto step_fail
@@ -189,21 +234,84 @@ if errorlevel 1 set "FAIL_STEP=推送文件"
 if errorlevel 1 goto step_fail
 goto verdict
 :run_exploit
+call :probe_ksu_live
+if defined KSU_LIVE goto already_live_block
+call :probe_plu_daemon
+if defined PLU_DAEMON goto daemon_already_block
+%ADB% shell "if [ -f %PKG%/g182a ]; then echo FILE_OK; else echo FILE_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"FILE_OK" "%TEMP%\plu_file.txt" >nul || goto need_push_block
 call :step_exploit
 if errorlevel 2 goto dev_lost
 if errorlevel 1 set "FAIL_STEP=运行漏洞程序"
 if errorlevel 1 goto step_fail
 goto verdict
 :run_load
+call :probe_ksu_live
+if defined KSU_LIVE goto already_live_block
+%ADB% shell "if [ -f %PKG%/g182a ] && [ -f %PKG%/kernelsu.ko ]; then echo FILE_OK; else echo FILE_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"FILE_OK" "%TEMP%\plu_file.txt" >nul || goto need_push_block
+call :probe_plu_daemon
+if not defined PLU_DAEMON goto need_daemon_block
 call :step_load
 if errorlevel 1 set "FAIL_STEP=加载 kernelsu.ko"
 if errorlevel 1 goto step_fail
 goto verdict
+:already_live_block
+echo.
+echo  ============================================================
+echo   [已拦截] 检测到 kernelsu 已加载（当前已处于 root 状态）。
+echo   未执行 %CMD%，如需重新执行请先硬重启手机后再试。
+echo  ============================================================
+goto done
+:daemon_already_block
+echo.
+echo  ============================================================
+echo   [已拦截] 检测到 root 守护进程 (@plu_su) 已在运行。
+echo   请直接选 [4] 加载模块，切勿重复触发漏洞。
+echo  ============================================================
+goto done
+:need_push_block
+echo.
+echo  ============================================================
+echo   [已拦截] 设备上缺少必要文件（%PKG%）。
+echo   未执行 %CMD%，请先选 [2] 推送文件（或直接选 [1] 完整流程）。
+echo  ============================================================
+set "RC=1"
+goto done
+:need_daemon_block
+echo.
+echo  ============================================================
+echo   [已拦截] 未检测到 root 守护进程 (@plu_su)。
+echo   未执行 load，请先选 [3] 漏洞利用（或直接选 [1] 完整流程）。
+echo  ============================================================
+set "RC=1"
+goto done
 :run_su
+call :probe_ksu_live
+if not defined KSU_LIVE goto need_ksu_block
+%ADB% shell "/data/adb/su -c 'id && test -x /data/adb/ksu/bin/ksud && echo KSU_BIN_OK'" > "%TEMP%\plu_su_chk.txt" 2>&1
+findstr /C:"uid=0" "%TEMP%\plu_su_chk.txt" >nul && findstr /C:"KSU_BIN_OK" "%TEMP%\plu_su_chk.txt" >nul && goto su_already_ready
+%ADB% shell "if [ -f %PKG%/su_plu ] && [ -f %PKG%/setup_ksu.sh ] && [ -f %PKG%/restore_su_env.sh ]; then echo FILE_OK; else echo FILE_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"FILE_OK" "%TEMP%\plu_file.txt" >nul || goto need_push_block
 call :step_su
 if errorlevel 1 set "FAIL_STEP=修复 su"
 if errorlevel 1 goto step_fail
 goto verdict
+:su_already_ready
+echo.
+echo  ============================================================
+echo   [已拦截] 检测到 /data/adb/su (uid=0) 与 ksud 已正常可用。
+echo   未重复执行 su 修复（如需检查状态请选 [8]）。
+echo  ============================================================
+goto done
+:need_ksu_block
+echo.
+echo  ============================================================
+echo   [已拦截] 未检测到 kernelsu 内核模块（当前尚未取得临时 root）。
+echo   未执行 %CMD%，请先跑 [1] 完整流程（或依次跑 [2]/[3]/[4]）后再试。
+echo  ============================================================
+set "RC=1"
+goto done
 :run_zygisk
 call :step_zygisk
 if errorlevel 1 set "FAIL_STEP=启动Zygisk"
@@ -247,13 +355,23 @@ echo  ============================================================
 set "RC=2"
 goto done
 
+:probe_ksu_live
+set "KSU_LIVE="
+%ADB% shell "grep -m1 '^kernelsu ' /proc/modules" > "%TEMP%\plu_ksu.txt" 2>&1
+findstr /B /C:"kernelsu " "%TEMP%\plu_ksu.txt" >nul && set "KSU_LIVE=1"
+exit /b 0
+
+:probe_plu_daemon
+set "PLU_DAEMON="
+%ADB% shell "grep -q '@plu_su' /proc/net/unix 2>/dev/null && echo DAEMON_OK" > "%TEMP%\plu_dmn.txt" 2>&1
+findstr /C:"DAEMON_OK" "%TEMP%\plu_dmn.txt" >nul && set "PLU_DAEMON=1"
+exit /b 0
+
 :step_adb
 echo.
 echo  [步骤 1/7] 检查手机连接与 root 状态
-set "KSU_LIVE="
-%ADB% shell "grep -m1 '^kernelsu ' /proc/modules" > "%TEMP%\plu_ksu.txt" 2>&1
+call :probe_ksu_live
 type "%TEMP%\plu_ksu.txt"
-findstr /B /C:"kernelsu " "%TEMP%\plu_ksu.txt" >nul && set "KSU_LIVE=1"
 if not defined KSU_LIVE echo   当前没有加载 kernelsu 模块，属于正常情况。
 if defined KSU_LIVE echo   发现 kernelsu 已加载，手机目前处于 root 状态。
 echo   第 1 步完成。
@@ -397,7 +515,7 @@ if "%HAS_ZN%%HAS_LSP%"=="01" goto skip_znlsp_nozn
 if "%HAS_ZN%%HAS_LSP%"=="10" goto znlsp_only_zn
 echo   顺序：起 zygiskd → 起 lspd 并等 lspbridge socket → 重启 zygote → 等 system_server 的 companion 连上。
 echo   顺序不能反：zygote 重启时 companion 会立刻 connect，lspd 还没建 socket 就是 Connection refused。
-%ADB% shell "/data/adb/su -c 'rm -f /data/local/tmp/znlsp_up.log && echo LOG_DEL_OK'" > "%TEMP%\plu_logdel.txt" 2>&1
+%ADB% shell "rm -f /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log && : > /data/local/tmp/znlsp_up.log && : > /data/local/tmp/zn_daemon.log && : > /data/local/tmp/lspd_daemon.log && chmod 666 /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log && echo LOG_DEL_OK" > "%TEMP%\plu_logdel.txt" 2>&1
 findstr /C:"LOG_DEL_OK" "%TEMP%\plu_logdel.txt" >nul || goto fail_znlsp
 %ADB% shell /data/adb/su -c %PKG%/znlsp_up.sh | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 %ADB% shell "grep -q 'RESULT=OK' /data/local/tmp/znlsp_up.log && echo RESULT_OK" > "%TEMP%\plu_znlsp.txt" 2>&1
@@ -406,7 +524,7 @@ echo   Zygisk Next 与 LSPosed 已启动（桥接已建立），第 6 步完成。
 exit /b 0
 :znlsp_only_zn
 echo   检测到已安装 Zygisk Next（未安装 LSPosed），仅启动 Zygisk Next...
-%ADB% shell "/data/adb/su -c 'rm -f /data/local/tmp/zn_up.log && echo LOG_DEL_OK'" > "%TEMP%\plu_logdel.txt" 2>&1
+%ADB% shell "rm -f /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && : > /data/local/tmp/zn_up.log && : > /data/local/tmp/zn_daemon.log && chmod 666 /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && echo LOG_DEL_OK" > "%TEMP%\plu_logdel.txt" 2>&1
 findstr /C:"LOG_DEL_OK" "%TEMP%\plu_logdel.txt" >nul || goto fail_zn_only
 %ADB% shell /data/adb/su -c %PKG%/zn_up.sh | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 %ADB% shell "grep -q 'RESULT=OK' /data/local/tmp/zn_up.log && echo RESULT_OK" > "%TEMP%\plu_zn.txt" 2>&1
@@ -415,11 +533,11 @@ echo   Zygisk Next 已启动（未安装 LSPosed，已跳过 LSPosed），第 6 步完成。
 exit /b 0
 :skip_znlsp_none
 echo   [跳过] 尚未安装 Zygisk Next / LSPosed 模块，跳过模块启动。
-echo   提示：临时 root 已可用；如需使用模块，请先选菜单 [9] 配置管理器，安装 Zygisk Next（实测 1.5.3-880）与 LSPosed（实测 2.2.3-7982）后再重跑。
+echo   提示：临时 root 已可用；如需使用模块，请先选菜单 [9] 配置管理器，安装 Zygisk Next / LSPosed 后再选 [6]/[7] 拉起。
 exit /b 0
 :skip_znlsp_nozn
 echo   [跳过] 检测到 LSPosed 但未安装 Zygisk Next（LSPosed 依赖 Zygisk Next），跳过模块启动。
-echo   提示：请先在 KernelSU Manager 中安装 Zygisk Next 模块后再重跑本流程。
+echo   提示：请先在 KernelSU / FinaSU 管理器中安装 Zygisk Next 模块后再拉起。
 exit /b 0
 :fail_zn_only
 echo  [失败] zn_up.sh 没有跑通，设备侧日志 /data/local/tmp/zn_up.log 里有详细原因。
@@ -435,7 +553,9 @@ echo  [单独操作] 启动 Zygisk Next
 findstr /C:"uid=0" "%TEMP%\plu_modchk.txt" >nul || goto need_root
 %ADB% shell "/data/adb/su -c 'test -d /data/adb/modules/zygisksu && echo MOD_OK'" > "%TEMP%\plu_modchk.txt" 2>&1
 findstr /C:"MOD_OK" "%TEMP%\plu_modchk.txt" >nul || goto skip_zygisk
-%ADB% shell "/data/adb/su -c 'rm -f /data/local/tmp/zn_up.log && echo LOG_DEL_OK'" > "%TEMP%\plu_logdel.txt" 2>&1
+%ADB% shell "if [ -f %PKG%/zn_up.sh ]; then echo ZSH_OK; else echo ZSH_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"ZSH_OK" "%TEMP%\plu_file.txt" >nul || call :push_zn_up
+%ADB% shell "rm -f /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && : > /data/local/tmp/zn_up.log && : > /data/local/tmp/zn_daemon.log && chmod 666 /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && echo LOG_DEL_OK" > "%TEMP%\plu_logdel.txt" 2>&1
 findstr /C:"LOG_DEL_OK" "%TEMP%\plu_logdel.txt" >nul || goto fail_zygisk
 %ADB% shell /data/adb/su -c %PKG%/zn_up.sh | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 %ADB% shell "grep -q 'RESULT=OK' /data/local/tmp/zn_up.log && echo RESULT_OK" > "%TEMP%\plu_zn.txt" 2>&1
@@ -460,7 +580,11 @@ echo  [单独操作] 启动 LSPosed
 findstr /C:"uid=0" "%TEMP%\plu_modchk.txt" >nul || goto need_root
 %ADB% shell "/data/adb/su -c 'test -d /data/adb/modules/zygisk_lsposed && echo MOD_OK'" > "%TEMP%\plu_modchk.txt" 2>&1
 findstr /C:"MOD_OK" "%TEMP%\plu_modchk.txt" >nul || goto skip_lsp
-%ADB% shell "/data/adb/su -c 'rm -f /data/local/tmp/lsp_up.log && echo LOG_DEL_OK'" > "%TEMP%\plu_logdel.txt" 2>&1
+%ADB% shell "pidof zn-daemon >/dev/null && echo ZN_RUN_OK" > "%TEMP%\plu_pid.txt" 2>&1
+findstr /C:"ZN_RUN_OK" "%TEMP%\plu_pid.txt" >nul || goto need_zn_for_lsp
+%ADB% shell "if [ -f %PKG%/lsp_up.sh ] && [ -f %PKG%/diag_lsp_bridge.sh ]; then echo LSH_OK; else echo LSH_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"LSH_OK" "%TEMP%\plu_file.txt" >nul || call :push_lsp_up
+%ADB% shell "rm -f /data/local/tmp/lsp_up.log /data/local/tmp/lspd_daemon.log && : > /data/local/tmp/lsp_up.log && : > /data/local/tmp/lspd_daemon.log && chmod 666 /data/local/tmp/lsp_up.log /data/local/tmp/lspd_daemon.log && echo LOG_DEL_OK" > "%TEMP%\plu_logdel.txt" 2>&1
 findstr /C:"LOG_DEL_OK" "%TEMP%\plu_logdel.txt" >nul || goto fail_lsp
 %ADB% shell /data/adb/su -c %PKG%/lsp_up.sh | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 %ADB% shell "grep -q 'RESULT=OK' /data/local/tmp/lsp_up.log && echo RESULT_OK" > "%TEMP%\plu_lsp.txt" 2>&1
@@ -470,8 +594,13 @@ exit /b 0
 :skip_lsp
 echo   [跳过] 手机上没装 LSPosed（/data/adb/modules/zygisk_lsposed 不存在）。
 exit /b 0
+:need_zn_for_lsp
+echo  [已拦截] 未检测到 Zygisk Next (zn-daemon)，LSPosed 依赖它。
+echo  请先选菜单 [6] 启动Zygisk，再运行 [7] 启动LSPosed。
+exit /b 1
 :fail_lsp
 echo  [失败] LSPosed 没有起来或桥接没建立。
+%ADB% shell "rm -f /data/local/tmp/lsp_diag.log && : > /data/local/tmp/lsp_diag.log && chmod 666 /data/local/tmp/lsp_diag.log" >nul 2>&1
 %ADB% shell /data/adb/su -c %PKG%/diag_lsp_bridge.sh | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 %ADB% shell "cat /data/local/tmp/lsp_diag.log" | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 exit /b 1
@@ -509,6 +638,8 @@ findstr /C:"ZN_OK" "%TEMP%\plu_pid.txt" >nul && set "ZYG=1"
 if not "%HAS_LSP%"=="1" goto verify_summary
 %ADB% shell "pidof lspd >/dev/null && echo LSPD_OK" > "%TEMP%\plu_pid.txt" 2>&1
 findstr /C:"LSPD_OK" "%TEMP%\plu_pid.txt" >nul && set "LSPD=1"
+%ADB% shell "if [ -f %PKG%/verify_lsp.sh ]; then echo VSH_OK; else echo VSH_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"VSH_OK" "%TEMP%\plu_file.txt" >nul || call :push_verify_lsp
 %ADB% shell "/data/adb/su -c 'sh %PKG%/verify_lsp.sh'" > "%TEMP%\plu_verify.txt" 2>&1
 type "%TEMP%\plu_verify.txt" | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
 findstr /C:"RESULT=OK" "%TEMP%\plu_verify.txt" >nul && set "LSPOK=1"
@@ -559,27 +690,60 @@ exit /b 1
 :verify_ok
 echo   检查全部通过，第 7 步完成。
 exit /b 0
+:push_verify_lsp
+%ADB% shell mkdir -p %PKG% >nul 2>nul
+%ADB% push "%SRC%\scripts\verify_lsp.sh" "%PKG%/verify_lsp.sh" >nul 2>nul
+%ADB% shell chmod 755 %PKG%/verify_lsp.sh >nul 2>nul
+exit /b 0
+:push_zn_up
+%ADB% shell mkdir -p %PKG% >nul 2>nul
+%ADB% push "%SRC%\scripts\zn_up.sh" "%PKG%/zn_up.sh" >nul 2>nul
+%ADB% shell chmod 755 %PKG%/zn_up.sh >nul 2>nul
+exit /b 0
+:push_lsp_up
+%ADB% shell mkdir -p %PKG% >nul 2>nul
+%ADB% push "%SRC%\scripts\lsp_up.sh" "%PKG%/lsp_up.sh" >nul 2>nul
+%ADB% push "%SRC%\scripts\diag_lsp_bridge.sh" "%PKG%/diag_lsp_bridge.sh" >nul 2>nul
+%ADB% shell chmod 755 %PKG%/lsp_up.sh %PKG%/diag_lsp_bridge.sh >nul 2>nul
+exit /b 0
+:push_mgr_files
+%ADB% shell mkdir -p %PKG% >nul 2>nul
+%ADB% push "%SRC%\scripts\patch_libksud.sh" "%PKG%/patch_libksud.sh" >nul 2>nul
+%ADB% push "%SRC%\scripts\patch_finasu.sh" "%PKG%/patch_finasu.sh" >nul 2>nul
+%ADB% push "%SRC%\ksu\userspace\libksud_launcher_raw" "%PKG%/libksud_launcher" >nul 2>nul
+%ADB% push "%SRC%\ksu\build\ksud.real" "%PKG%/ksud.real" >nul 2>nul
+%ADB% shell chmod 755 %PKG%/patch_libksud.sh %PKG%/patch_finasu.sh %PKG%/libksud_launcher %PKG%/ksud.real >nul 2>nul
+exit /b 0
 
 :step_manager
 echo.
 echo  [配置管理器] 配置 KernelSU / FinaSU 管理器并替换 libksud.so
+%ADB% shell "/data/adb/su -c 'id'" > "%TEMP%\plu_file.txt" 2>&1
+findstr /C:"uid=0" "%TEMP%\plu_file.txt" >nul || goto manager_nosu
+call :push_mgr_files
 %ADB% shell "if [ -f %PKG%/patch_libksud.sh ] && [ -f %PKG%/libksud_launcher ] && [ -f %PKG%/ksud.real ]; then echo FILE_OK; else echo FILE_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
 findstr /C:"FILE_OK" "%TEMP%\plu_file.txt" >nul || goto manager_nofiles
-%ADB% shell "if [ -f /data/adb/su ]; then echo SU_OK; else echo SU_MISSING; fi" > "%TEMP%\plu_file.txt" 2>&1
-findstr /C:"SU_OK" "%TEMP%\plu_file.txt" >nul || goto manager_nosu
+%ADB% shell "if pm path me.weishu.kernelsu >/dev/null 2>&1 || pm path me.yuki.fina >/dev/null 2>&1 || pm path me.yuki.fina.pr >/dev/null 2>&1; then echo MGR_INSTALLED; else echo MGR_NONE; fi" > "%TEMP%\plu_mgr.txt" 2>&1
+findstr /C:"MGR_INSTALLED" "%TEMP%\plu_mgr.txt" >nul && goto manager_skip_install
+echo   未检测到已安装的管理器，正在安装仓库自带的官方 KernelSU.apk...
 %ADB% install -r "%SRC%\ksu\build\KernelSU.apk"
 if errorlevel 1 exit /b 1
+goto manager_do_patch
+:manager_skip_install
+echo   检测到手机已安装 KernelSU / FinaSU 管理器，跳过安装官方 APK，直接为其打补丁...
+:manager_do_patch
 %ADB% shell "rm -f /data/local/tmp/patch_libksud.sh /data/local/tmp/libksud_launcher /data/local/tmp/ksud.real && cp -f %PKG%/patch_libksud.sh /data/local/tmp/ && cp -f %PKG%/libksud_launcher /data/local/tmp/ && cp -f %PKG%/ksud.real /data/local/tmp/ && chmod 755 /data/local/tmp/patch_libksud.sh /data/local/tmp/libksud_launcher /data/local/tmp/ksud.real"
 if errorlevel 1 exit /b 1
-%ADB% shell /data/adb/su -c "sh /data/local/tmp/patch_libksud.sh"
-if errorlevel 1 exit /b 1
+%ADB% shell "/data/adb/su -c 'sh /data/local/tmp/patch_libksud.sh'" > "%TEMP%\plu_patch.txt" 2>&1
+type "%TEMP%\plu_patch.txt" | powershell -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936);while(($l=[Console]::In.ReadLine()) -ne $null){[Console]::WriteLine($l)}"
+findstr /C:"PATCH_DONE" "%TEMP%\plu_patch.txt" >nul || exit /b 1
 echo   管理器已配置。
 exit /b 0
 :manager_nofiles
 echo  [失败] %PKG% 下缺 patch_libksud.sh / libksud_launcher / ksud.real，请先跑 [2] 推送文件。
 exit /b 1
 :manager_nosu
-echo  [失败] /data/adb/su 还不存在，请先跑完 root 相关步骤。
+echo  [失败] 尚未取得有效 root（/data/adb/su -c id 未返回 uid=0），请先跑完 root 相关步骤。
 exit /b 1
 
 :verdict

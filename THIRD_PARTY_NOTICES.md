@@ -16,3 +16,7 @@ This repository contains components under different open-source licenses:
 ## KernelSnitch
 - Upstream: https://github.com/lukasmaar/kernelsnitch
 - `exploit/ksn/kernelsnitch/` is derived from the KernelSnitch project (with `futex_hash.h` also incorporating Jenkins `jhash` code with original inline copyright notices preserved). See `LICENSES/Apache-2.0.txt` and inline file headers for details.
+
+## FinaSU
+- Upstream: https://github.com/LyraVoid/FinaSU
+- `ksu/kmod/` and `scripts/patch_finasu.sh` reference FinaSU UAPI 7 ioctl and manager conventions for compatibility; no FinaSU APK or binaries are bundled in this repository.

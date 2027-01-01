@@ -8,12 +8,15 @@ set -e
 
 PKG="${1:-}"
 LAUNCHER="${2:-}"
+SCRIPT_DIR=$(dirname "$0")
 if [ -z "$LAUNCHER" ]; then
   for cand in \
+    "$SCRIPT_DIR/libksud_launcher" \
+    "$SCRIPT_DIR/libksud_launcher_raw" \
+    /data/local/tmp/PLU_test/libksud_launcher \
     /data/local/tmp/libksud_launcher_raw \
     /data/local/tmp/libksud_launcher_finasu \
-    /data/local/tmp/libksud_launcher \
-    /data/local/tmp/PLU_test/libksud_launcher; do
+    /data/local/tmp/libksud_launcher; do
     if [ -f "$cand" ]; then
       LAUNCHER="$cand"
       break
@@ -41,7 +44,17 @@ echo "== 1. 停止 $PKG =="
 am force-stop "$PKG" || true
 
 echo "== 2. 定位 libksud.so =="
-LIB=$(find /data/app -path "*$PKG*" -name libksud.so 2>/dev/null | head -1)
+LIB=""
+APK_PATH=$(pm path "$PKG" 2>/dev/null | head -1 | sed 's/^package://' || true)
+if [ -n "$APK_PATH" ]; then
+  CAND="$(dirname "$APK_PATH")/lib/arm64/libksud.so"
+  if [ -f "$CAND" ]; then
+    LIB="$CAND"
+  fi
+fi
+if [ -z "$LIB" ]; then
+  LIB=$(find /data/app -path "*/${PKG}-*" -name libksud.so 2>/dev/null | head -1 || true)
+fi
 echo "LIB=$LIB"
 if [ -z "$LIB" ]; then
   echo "[失败] 未在 /data/app 下找到 $PKG 的 libksud.so（请确认已安装 arm64 版 APK）"

@@ -11,7 +11,7 @@ say(){ echo "$1"; echo "$1" >> "$LOG"; }
 
 say "== 现状 =="
 say "lspd=$(pidof lspd) comp=$(pidof zn-zygisk-companion64) ns=$(pidof zn-nsdaemon-zygote) zn-daemon=$(pidof zn-daemon) zygote64=$(pidof zygote64) ss=$(pidof system_server)"
-SOCK=$(grep -c lspbridge /proc/net/unix 2>/dev/null)
+SOCK=$(grep -c lspbridge /proc/net/unix 2>/dev/null || echo 0)
 say "lspbridge socket 条目: $SOCK"
 grep lspbridge /proc/net/unix 2>/dev/null | head -5 >> "$LOG"
 

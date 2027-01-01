@@ -28,79 +28,52 @@ say "== [3] restore su / data/adb（阶段 2，经 su_plu 提权）=="
 /data/local/tmp/su_plu -c /data/local/tmp/restore_su_env.sh
 /data/local/tmp/su_plu -c /data/local/tmp/setup_ksu.sh
 
-# 模块目录检查挪到拿到 root 之后（/data/adb/modules 无 root 读不到）
-for d in "$ZN" "$LSP"; do
-  /data/adb/su -c "[ -d '$d' ]" || { echo "MISSING $d (请先在 Manager 里装好 Zygisk Next 和 LSPosed)"; exit 1; }
-done
-
-say "== [4] 清旧进程 + 起 zygiskd =="
-for n in lspd zn-zygisk-companion64 zn-nsdaemon-zygote zn-daemon; do
-  for p in $(pidof $n); do kill -9 "$p" 2>/dev/null; done
-done
-sleep 1
-rm -f "$ZN/.abort_msg"
-cd "$ZN" || exit 1
-export ZYGISK_ENABLED=1
-setsid ./bin/zygiskd daemon </dev/null >>/data/local/tmp/zn_daemon.log 2>&1 &
-i=0; while [ $i -lt 10 ]; do [ -n "$(pidof zn-daemon)" ] && break; sleep 1; i=$((i+1)); done
-[ -n "$(pidof zn-daemon)" ] || { say "FAIL: zygiskd 没起来"; tail -20 /data/local/tmp/zn_daemon.log >> "$LOG"; exit 2; }
-say "zn-daemon=$(pidof zn-daemon)"
-
-say "== [5] 先起 lspd，等 lspbridge socket =="
-cd "$LSP" || exit 1
-setsid ./daemon --force </dev/null >>/data/local/tmp/lspd_daemon.log 2>&1 &
-i=0
-while [ $i -lt 30 ]; do
-  [ -n "$(pidof lspd)" ] && grep -q lspbridge /proc/net/unix 2>/dev/null && break
-  sleep 1; i=$((i+1))
-done
-say "lspd=$(pidof lspd) (${i}s)"
-[ -n "$(pidof lspd)" ] || { say "FAIL: lspd 起不来"; tail -20 /data/local/tmp/lspd_daemon.log >> "$LOG"; exit 3; }
-grep -q lspbridge /proc/net/unix 2>/dev/null || { say "FAIL: 没有 lspbridge socket，不重启 zygote"; exit 4; }
-
-LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
-MARK=0
-[ -n "$LOGF" ] && MARK=$(wc -l < "$LOGF" 2>/dev/null)
-say "verbose=$LOGF mark=$MARK"
-
-say "== [6] 重启 zygote =="
-OLDZ=$(pidof zygote64); OLDS=$(pidof system_server)
-setprop ctl.restart zygote
-i=0
-while [ $i -lt 90 ]; do
-  NEWZ=$(pidof zygote64); SS=$(pidof system_server)
-  if [ -n "$NEWZ" ] && [ -n "$SS" ] && [ "$NEWZ" != "$OLDZ" ] && [ "$SS" != "$OLDS" ]; then break; fi
-  sleep 1; i=$((i+1))
-done
-say "zygote64=[$NEWZ] system_server=[$SS] waited=${i}s lspd=$(pidof lspd)"
-[ -n "$NEWZ" ] && [ -n "$SS" ] && [ "$SS" != "$OLDS" ] || { say "FAIL: zygote 没换代"; exit 5; }
-[ -n "$(pidof lspd)" ] || { say "FAIL: lspd 随 zygote 重启被带走"; exit 6; }
-
-say "== [7] 等 sent service to bridge =="
-hit=0; i=0
-while [ $i -lt 60 ]; do
-  # 每轮重新采样日志：处理日志轮换（新文件）、截断（行数回退）、初始不存在（后来创建）
-  LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
-  if [ -n "$LOGF" ]; then
-    LINES=$(wc -l < "$LOGF" 2>/dev/null || echo 0)
-    if [ "$LINES" -lt "$MARK" ]; then MARK=0; fi
-    if [ "$(tail -n +$((MARK+1)) "$LOGF" 2>/dev/null | grep -c 'sent service to bridge')" -gt 0 ]; then
-      hit=1; break
-    fi
+# 模块目录检查挪到拿到 root 之后（/data/adb/modules 无 root 读不到），未安装时自适应跳过
+HAS_ZN=0
+HAS_LSP=0
+/data/adb/su -c "[ -d '$ZN' ]" && HAS_ZN=1
+/data/adb/su -c "[ -d '$LSP' ]" && HAS_LSP=1
+if [ "$HAS_ZN" -eq 0 ]; then
+  if [ "$HAS_LSP" -eq 1 ]; then
+    say "[跳过] 检测到 LSPosed 但未安装 Zygisk Next，跳过模块拉起（临时 root 已可用）"
+  else
+    say "[跳过] 未安装 Zygisk Next / LSPosed 模块，核心临时 root 已恢复"
   fi
-  sleep 1; i=$((i+1))
-done
-say "waited=${i}s hit=${hit} ns=$(pidof zn-nsdaemon-zygote) comp=$(pidof zn-zygisk-companion64) lspd=$(pidof lspd)"
-/data/adb/su -c id 2>&1
-if [ "$hit" -eq 1 ]; then
+  /data/adb/su -c id 2>&1
   say "RESULT=OK"
   say "RECOVER_DONE"
   exit 0
 fi
+
+# 后续模块拉起必须在 root (uid=0) 上下文中运行，直接复用已加固的 zn_up.sh / znlsp_up.sh
+if [ "$HAS_LSP" -eq 0 ]; then
+  say "== [4] 未安装 LSPosed，通过 root 执行 zn_up.sh 拉起 Zygisk Next =="
+  [ -f "$PKG/zn_up.sh" ] || { say "FAIL: 缺少 $PKG/zn_up.sh"; say "RESULT=FAIL"; exit 2; }
+  rm -f /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && : > /data/local/tmp/zn_up.log && : > /data/local/tmp/zn_daemon.log && chmod 666 /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log
+  if /data/adb/su -c "sh '$PKG/zn_up.sh'"; then
+    [ -f /data/local/tmp/zn_up.log ] && cat /data/local/tmp/zn_up.log >> "$LOG"
+    /data/adb/su -c id 2>&1
+    say "RESULT=OK"
+    say "RECOVER_DONE"
+    exit 0
+  fi
+  [ -f /data/local/tmp/zn_up.log ] && cat /data/local/tmp/zn_up.log >> "$LOG"
+  say "FAIL: zn_up.sh 未通过，详见 /data/local/tmp/zn_up.log 与 $LOG"
+  say "RESULT=FAIL"
+  exit 7
+fi
+
+say "== [4] 通过 root 执行 znlsp_up.sh 拉起 Zygisk Next + LSPosed =="
+[ -f "$PKG/znlsp_up.sh" ] || { say "FAIL: 缺少 $PKG/znlsp_up.sh"; say "RESULT=FAIL"; exit 2; }
+rm -f /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log && : > /data/local/tmp/znlsp_up.log && : > /data/local/tmp/zn_daemon.log && : > /data/local/tmp/lspd_daemon.log && chmod 666 /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log
+if /data/adb/su -c "sh '$PKG/znlsp_up.sh'"; then
+  [ -f /data/local/tmp/znlsp_up.log ] && cat /data/local/tmp/znlsp_up.log >> "$LOG"
+  /data/adb/su -c id 2>&1
+  say "RESULT=OK"
+  say "RECOVER_DONE"
+  exit 0
+fi
+[ -f /data/local/tmp/znlsp_up.log ] && cat /data/local/tmp/znlsp_up.log >> "$LOG"
+say "FAIL: znlsp_up.sh 未通过，详见 /data/local/tmp/znlsp_up.log 与 $LOG"
 say "RESULT=FAIL"
-say "-- verbose 新行 --"
-[ -n "$LOGF" ] && tail -n +$((MARK+1)) "$LOGF" | grep -nE "starting server|sent service to bridge|no response|Connection refused|system restarted" | tail -20 >> "$LOG"
-say "-- logcat --"
-logcat -d 2>/dev/null | grep -iE "LSPosed|lspbridge|zygisk" | tail -25 >> "$LOG"
-say "证据在 $LOG"
 exit 7

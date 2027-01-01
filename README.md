@@ -74,8 +74,8 @@ set SERIAL=<YOUR_SERIAL> && plu.bat status
 
 - 支持子命令：`push` / `exploit` / `load` / `su` / `zygisk` / `lsposed` / `manager` / `status` / `all`。
 - 支持环境变量：`ADB`（默认 `adb`）、`SERIAL`（多设备时指定序列号）、`PKG`（设备侧目录，默认 `/data/local/tmp/PLU_test`）。
-- 完整流程按 7 步顺序执行并在每步后检测设备在线状态（掉线自动中止并保留排错信息），第 6/7 步会按手机实际已安装的模块自适应处理：
-  - **首次使用（未刷模块）**：直接选 `[1] 完整流程` 即可完成临时 Root（第 6 步会自动跳过模块启动并提示成功），随后选 `[9] 配置管理器` 安装 KernelSU Manager 并替换 `libksud.so`，在 Manager 内刷入 **Zygisk Next** 与 **LSPosed** 后再重跑 `[1]` 即可自动拉起模块。
+- 完整流程按 7 步顺序执行并在每步后检测设备在线状态（掉线自动中止并保留排错信息），各菜单项均内置前置依赖检查与重复执行防呆（`[1]` 执行前会校验设备开机时长，低于 150 秒直接拒绝；已处于 Root 且 `su` 就绪时选 `[1]` 会直接拦截跳过），第 6/7 步会按手机实际已安装的模块自适应处理：
+  - **首次使用（未刷模块）**：直接选 `[1] 完整流程` 即可完成临时 Root（第 6 步会自动跳过模块启动并提示成功），随后选 `[9] 配置管理器` 安装 KernelSU Manager 并替换 `libksud.so`（若已安装 FinaSU 也会一并适配）。在管理器内刷入 **Zygisk Next** / **LSPosed** 或其他需软重启生效的模块后，无需重启设备重跑 `[1]`，直接依次运行 **`[6] 启动Zygisk`** 和 **`[7] 启动LSPosed`**（或执行 `adb shell /data/adb/su -c /data/local/tmp/PLU_test/znlsp_up.sh`）即可生效；**以后硬重启后**再跑 `[1]` 就会自动一次性拉起全部已装模块。
   - **已实测通过的模块版本**：**Zygisk Next `1.5.3-880`**（`/data/adb/modules/zygisksu`）+ **LSPosed `2.2.3 (7982)`**（`/data/adb/modules/zygisk_lsposed`）。同系列其他版本若目录结构与 `zygiskd`/`lspd` 入口一致一般也可兼容，但未经逐一验证；若使用 ReZygisk / NeoZygisk 等不同模块 ID 的实现，一键脚本会自动跳过模块步骤。
   - **仅安装 Zygisk Next**：自动仅拉起并核验 Zygisk Next，跳过 LSPosed。
   - **已装齐 Zygisk Next + LSPosed**：按固定时序完整拉起并完成全部 6 项核验。
@@ -115,7 +115,7 @@ adb shell su -c id
 或使用设备侧一键恢复脚本（**入口为普通 adb shell，不要加 `su`**；默认读取 `/data/local/tmp/PLU_test`，也可通过第 1 参数指定目录）：
 
 ```sh
-adb shell sh /data/local/tmp/recover_after_reboot.sh
+adb shell sh /data/local/tmp/PLU_test/recover_after_reboot.sh
 ```
 
 注意事项：
@@ -128,14 +128,15 @@ adb shell sh /data/local/tmp/recover_after_reboot.sh
 
 ## 模块安装与 Zygisk Next / LSPosed
 
-### 普通模块
+### 普通模块与软重启生效模块
 - Manager 内可直接安装模块 ZIP；支持热安装的模块（`MODULE_HOT_INSTALL_REQUEST=true`）可立即生效。
-- 晚加载临时 root 下装完常规模块**无需重启设备**，可手动触发各阶段：
+- 仅需触发阶段脚本的常规模块**无需重启设备**，可手动执行：
   ```sh
   adb shell su -c /data/adb/ksu/bin/ksud post-fs-data
   adb shell su -c /data/adb/ksu/bin/ksud services
   adb shell su -c /data/adb/ksu/bin/ksud boot-completed
   ```
+- **需要软重启生效的模块**（如 Zygisk 模块、需重新加载 `zygote` 的模块）：**不要使用 Manager 内的“软重启”**，也无需硬重启重跑 `[1]`；在已 Root 状态下直接在 `plu.bat`（或 `plu.sh`）中依次运行 **`[6] 启动Zygisk`** 和 **`[7] 启动LSPosed`**（如未装 LSPosed 则仅运行 `[6]`）即可加载生效。
 
 ### Zygisk Next + LSPosed 链路（已验证）
 已验证 Zygisk Next 1.5.3-880 + LSPosed 2.2.3 (7982) 链路完整可用、模块正常挂载并 hook。
@@ -149,7 +150,7 @@ adb shell sh /data/local/tmp/recover_after_reboot.sh
 - **推荐命令**：
   - 完整拉起（推荐，`plu.bat` 第 6 步默认调用）：
     ```sh
-    adb shell /data/adb/su -c /data/local/tmp/znlsp_up.sh
+    adb shell /data/adb/su -c /data/local/tmp/PLU_test/znlsp_up.sh
     ```
   - 分段排查（对应 `plu.bat` 菜单 `[6]` / `[7]`）：
     - `scripts/zn_up.sh`：仅启动 Zygisk Next 并重启 zygote，成功判据为 `zn-daemon` 与 `zn-nsdaemon-zygote` 存活且无 `.abort_msg`（`zn-zygisk-companion64` 为按需拉起的伴随进程，不作硬性失败判据），日志写入 `/data/local/tmp/zn_up.log`。
@@ -205,6 +206,14 @@ musl-gcc -O2 -static -Wall -Wextra -I<plu_ksu_dir> -I<su_client_dir> -o su_plu s
 - `ksud.real` (aarch64-linux-android): `6f8bea8ebd31517fa78b0f49855d2eec1505d4bc9891fc1e565d760a3d12833c`
 
 完整文件校验清单见 `SHA256SUMS.txt`。
+
+---
+
+## 致谢
+
+- **[tiann/KernelSU](https://github.com/tiann/KernelSU)**：提供 KernelSU 架构规范、UAPI 定义以及官方 Manager / `ksud` 上游实现。
+- **[LyraVoid/FinaSU](https://github.com/LyraVoid/FinaSU)**：提供 FinaSU 管理器与 UAPI 7 扩展接口参考。
+- **[lukasmaar/kernelsnitch](https://github.com/lukasmaar/kernelsnitch)**：`exploit/ksn/kernelsnitch/` 上游开源实现。
 
 ---
 

@@ -10,7 +10,7 @@ say "== lsp_diag start $(date) =="
 say "id=$(id)"
 say "kernelsu=$(grep -m1 kernelsu /proc/modules)"
 say "procs: zn-daemon=$(pidof zn-daemon) zn-nsdaemon-zygote=$(pidof zn-nsdaemon-zygote) zn-zygisk-companion64=$(pidof zn-zygisk-companion64) lspd=$(pidof lspd) zygote64=$(pidof zygote64) system_server=$(pidof system_server)"
-say "abort_msg=$(cat $ZN/.abort_msg 2>/dev/null || echo none)"
+say "abort_msg=$(cat /data/adb/zygisksu/.abort_msg 2>/dev/null || echo none)"
 
 say "-- lsposed 模块目录 --"
 ls -la "$LSP" 2>&1 | sed 's/^/  /' >> "$LOG"

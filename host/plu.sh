@@ -41,7 +41,16 @@ cmd_push() {
 }
 
 cmd_manager() {
-  "${ADB[@]}" install -r "$SRC/ksu/build/KernelSU.apk"
+  if ! run '/data/adb/su -c id' 2>/dev/null | grep -q 'uid=0'; then
+    echo "[失败] 尚未取得有效 root（/data/adb/su -c id 未返回 uid=0），请先跑完 root 相关步骤。" >&2
+    return 1
+  fi
+  if run 'pm path me.weishu.kernelsu >/dev/null 2>&1 || pm path me.yuki.fina >/dev/null 2>&1 || pm path me.yuki.fina.pr >/dev/null 2>&1'; then
+    echo "[信息] 检测到手机已安装受支持管理器（KernelSU / FinaSU），跳过重复安装官方 APK，直接打补丁。"
+  else
+    echo "[信息] 未检测到任何管理器，正在安装仓库内置的官方 KernelSU.apk..."
+    "${ADB[@]}" install -r "$SRC/ksu/build/KernelSU.apk"
+  fi
   push "$SRC/ksu/userspace/libksud_launcher_raw" /data/local/tmp/libksud_launcher
   push "$SRC/ksu/build/ksud.real" /data/local/tmp/ksud.real
   push "$SRC/scripts/patch_libksud.sh" /data/local/tmp/patch_libksud.sh
@@ -50,17 +59,75 @@ cmd_manager() {
   run "/data/adb/su -c 'sh /data/local/tmp/patch_libksud.sh'"
 }
 
+guard_not_live() {
+  if run 'grep -qm1 "^kernelsu " /proc/modules' >/dev/null 2>&1; then
+    echo "[已拦截] 检测到 kernelsu 已加载（手机当前已处于 root 状态），已跳过以防重复运行。"
+    echo "如需重新执行，请先硬重启手机后再试。"
+    return 1
+  fi
+  return 0
+}
+
+guard_daemon_not_running() {
+  if run 'grep -q "@plu_su" /proc/net/unix' >/dev/null 2>&1; then
+    echo "[已拦截] 检测到 root 守护进程 (@plu_su) 已在运行，请直接执行 load，切勿重复触发漏洞。"
+    return 1
+  fi
+  return 0
+}
+
+guard_daemon_running() {
+  if ! run 'grep -q "@plu_su" /proc/net/unix' >/dev/null 2>&1; then
+    echo "[已拦截] 未检测到 root 守护进程 (@plu_su)，请先执行 exploit（或 all）。" >&2
+    return 1
+  fi
+  return 0
+}
+
+guard_ksu_live() {
+  if ! run 'grep -qm1 "^kernelsu " /proc/modules' >/dev/null 2>&1; then
+    echo "[已拦截] 未检测到 kernelsu 内核模块（当前尚未取得临时 root），请先完成加载后再试。" >&2
+    return 1
+  fi
+  return 0
+}
+
+guard_su_ready() {
+  if ! run 'test -f /data/adb/su' >/dev/null 2>&1; then
+    echo "[已拦截] /data/adb/su 还不存在，请先跑完 root 与 su 修复步骤。" >&2
+    return 1
+  fi
+  return 0
+}
+
 cmd_exploit() {
+  guard_not_live || return 0
+  guard_daemon_not_running || return 0
+  if ! run "test -f $PKG_DIR/g182a" >/dev/null 2>&1; then
+    echo "[已拦截] 设备上缺少 $PKG_DIR/g182a，请先执行 push。" >&2
+    return 1
+  fi
   run "$PKG_DIR/g182a" 11 156 0 0 0 2 128 32 14 1
 }
 
 cmd_load() {
+  guard_not_live || return 0
+  if ! run "test -f $PKG_DIR/g182a && test -f $PKG_DIR/kernelsu.ko" >/dev/null 2>&1; then
+    echo "[已拦截] 设备上缺少 $PKG_DIR/g182a 或 kernelsu.ko，请先执行 push。" >&2
+    return 1
+  fi
+  guard_daemon_running || return 1
   run "$PKG_DIR/g182a" c __mod "$PKG_DIR/kernelsu.ko"
   run grep -m1 '^kernelsu ' /proc/modules
   run ls -l /dev/ksu_plu
 }
 
 cmd_su() {
+  guard_ksu_live || return 1
+  if run '/data/adb/su -c id' 2>/dev/null | grep -q 'uid=0' && run '/data/adb/su -c "test -x /data/adb/ksu/bin/ksud"' >/dev/null 2>&1; then
+    echo "[已拦截] 检测到 /data/adb/su (uid=0) 与 /data/adb/ksu/bin/ksud 已正常可用，无需重复修复。"
+    return 0
+  fi
   push "$SRC/ksu/userspace/su_plu" /data/local/tmp/su_plu
   run chmod 755 /data/local/tmp/su_plu
   push "$SRC/ksu/build/ksud.real" /data/local/tmp/ksud.real
@@ -75,16 +142,24 @@ cmd_su() {
 }
 
 cmd_zygisk() {
+  guard_su_ready || return 1
   push "$SRC/scripts/zn_up.sh" /data/local/tmp/zn_up.sh
   run chmod 755 /data/local/tmp/zn_up.sh
+  run "rm -f /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log && : > /data/local/tmp/zn_up.log && : > /data/local/tmp/zn_daemon.log && chmod 666 /data/local/tmp/zn_up.log /data/local/tmp/zn_daemon.log"
   run "/data/adb/su -c /data/local/tmp/zn_up.sh"
   run "cat /data/local/tmp/zn_up.log"
   run "grep -q 'RESULT=OK' /data/local/tmp/zn_up.log" || return 1
 }
 
 cmd_lsposed() {
+  guard_su_ready || return 1
+  if ! run 'pidof zn-daemon >/dev/null 2>&1'; then
+    echo "[已拦截] 未检测到 Zygisk Next (zn-daemon)，LSPosed 依赖它，请先执行 zygisk。" >&2
+    return 1
+  fi
   push "$SRC/scripts/lsp_up.sh" /data/local/tmp/lsp_up.sh
   run chmod 755 /data/local/tmp/lsp_up.sh
+  run "rm -f /data/local/tmp/lsp_up.log /data/local/tmp/lspd_daemon.log && : > /data/local/tmp/lsp_up.log && : > /data/local/tmp/lspd_daemon.log && chmod 666 /data/local/tmp/lsp_up.log /data/local/tmp/lspd_daemon.log"
   run "/data/adb/su -c /data/local/tmp/lsp_up.sh"
   run "cat /data/local/tmp/lsp_up.log"
   run "grep -q 'RESULT=OK' /data/local/tmp/lsp_up.log" || return 1
@@ -109,6 +184,7 @@ cmd_znlsp() {
   fi
   push "$SRC/scripts/znlsp_up.sh" /data/local/tmp/znlsp_up.sh
   run chmod 755 /data/local/tmp/znlsp_up.sh
+  run "rm -f /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log && : > /data/local/tmp/znlsp_up.log && : > /data/local/tmp/zn_daemon.log && : > /data/local/tmp/lspd_daemon.log && chmod 666 /data/local/tmp/znlsp_up.log /data/local/tmp/zn_daemon.log /data/local/tmp/lspd_daemon.log"
   run "/data/adb/su -c /data/local/tmp/znlsp_up.sh"
   run "cat /data/local/tmp/znlsp_up.log"
   run "grep -q 'RESULT=OK' /data/local/tmp/znlsp_up.log" || return 1
@@ -155,8 +231,34 @@ dev_ok() {
 }
 
 cmd_all() {
-  local step
-  for step in cmd_push cmd_exploit cmd_load cmd_su cmd_znlsp cmd_status; do
+  local step steps up wait_sec
+  up=$(run cut -d. -f1 /proc/uptime 2>/dev/null | tr -dc '0-9')
+  if [ -z "$up" ]; then
+    echo "[失败] 无法读取设备开机时长 (/proc/uptime)，已拒绝执行 all。" >&2
+    return 1
+  fi
+  if [ "$up" -lt 150 ]; then
+    wait_sec=$((150 - up))
+    echo "[已拦截] 设备刚开机不久（当前已开机 ${up} 秒，低于 150 秒）。" >&2
+    echo "请再等待约 ${wait_sec} 秒（开机满 150 秒以上）后再执行 all。" >&2
+    return 1
+  fi
+  echo "[信息] 设备已开机 ${up} 秒（已满 150 秒），继续执行..."
+  if run 'grep -qm1 "^kernelsu " /proc/modules' >/dev/null 2>&1; then
+    if run '/data/adb/su -c id' 2>/dev/null | grep -q 'uid=0'; then
+      echo "[已拦截] 检测到手机当前已处于完整 root 状态（kernelsu 与 /data/adb/su 均已就绪），无需重复运行 all。"
+      echo "提示：查状态请跑 status；单独拉起模块请跑 zygisk / lsposed；配管理器请跑 manager；重头来过请先硬重启。"
+      return 0
+    fi
+    echo "[信息] 检测到 kernelsu 已加载但 su 未就绪，跳过重复加载，继续修复 su 与模块检查。"
+    steps=(cmd_push cmd_su cmd_znlsp cmd_status)
+  elif run 'grep -q "@plu_su" /proc/net/unix' >/dev/null 2>&1; then
+    echo "[信息] 检测到 root 守护进程 (@plu_su) 已运行，跳过重复漏洞利用，继续加载模块与恢复环境。"
+    steps=(cmd_push cmd_load cmd_su cmd_znlsp cmd_status)
+  else
+    steps=(cmd_push cmd_exploit cmd_load cmd_su cmd_znlsp cmd_status)
+  fi
+  for step in "${steps[@]}"; do
     $step
     if ! dev_ok; then
       echo "[dev_lost] 检测到设备已断开连接。可能原因：内核 panic、系统崩溃或数据线松动。"

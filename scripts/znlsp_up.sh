@@ -26,7 +26,11 @@ for m in "$ZN" "$LSP"; do
     [ -e "$m/$f" ] && bad "$(basename $m)/$f 存在 -> Manager 里启用/重装该模块"
   done
 done
-[ -e "$ZN/.abort_msg" ] && bad "zygisksu/.abort_msg 存在" || ok "无 .abort_msg"
+if [ -e /data/adb/zygisksu/.abort_msg ]; then
+  say "[提示] 检测到上次残留 /data/adb/zygisksu/.abort_msg，稍后启动前将清理：$(cat /data/adb/zygisksu/.abort_msg 2>/dev/null)"
+else
+  ok "无 .abort_msg"
+fi
 say "  lsposed: $(tr '\n' ' ' < "$LSP/module.prop" 2>/dev/null)"
 say "  zygisksu: $(tr '\n' ' ' < "$ZN/module.prop" 2>/dev/null)"
 say "  zn_modules.txt: $(tr '\n' ' ' < "$LSP/zn_modules.txt" 2>/dev/null)"
@@ -37,7 +41,7 @@ for n in lspd zn-zygisk-companion64 zn-nsdaemon-zygote zn-daemon; do
   for p in $(pidof $n); do kill -9 "$p" 2>/dev/null; done
 done
 sleep 1
-rm -f "$ZN/.abort_msg"
+rm -f /data/adb/zygisksu/.abort_msg "$ZN/.abort_msg"
 
 say "== 起 zygiskd =="
 cd "$ZN" || exit 1
@@ -61,6 +65,7 @@ grep -q lspbridge /proc/net/unix 2>/dev/null || { say "[X] lspd 在跑但 /proc/
 say "  $(grep lspbridge /proc/net/unix | head -1)"
 
 LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
+OLD_LOGF="$LOGF"
 MARK=0
 [ -n "$LOGF" ] && MARK=$(wc -l < "$LOGF" 2>/dev/null)
 say "  verbose=$LOGF mark=$MARK"
@@ -86,7 +91,10 @@ while [ $i -lt 60 ]; do
   LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
   if [ -n "$LOGF" ]; then
     LINES=$(wc -l < "$LOGF" 2>/dev/null || echo 0)
-    if [ "$LINES" -lt "$MARK" ]; then MARK=0; fi
+    if [ "$LOGF" != "$OLD_LOGF" ] || [ "$LINES" -lt "$MARK" ]; then
+      MARK=0
+      OLD_LOGF="$LOGF"
+    fi
     if [ "$(tail -n +$((MARK+1)) "$LOGF" 2>/dev/null | grep -c 'sent service to bridge')" -gt 0 ]; then
       hit=1; break
     fi
@@ -95,13 +103,14 @@ while [ $i -lt 60 ]; do
 done
 say "  waited=${i}s hit=${hit} ns=$(pidof zn-nsdaemon-zygote) comp=$(pidof zn-zygisk-companion64) lspd=$(pidof lspd)"
 
-if [ "$hit" -eq 1 ]; then
+if [ "$hit" -eq 1 ] && [ ! -f /data/adb/zygisksu/.abort_msg ]; then
   ok "桥接已建立：sent service to bridge"
   tail -n +$((MARK+1)) "$LOGF" | grep -nE "starting server|sent service to bridge|no response from bridge|Connection refused|system restarted" | tail -20 >> "$LOG"
   say "RESULT=OK"
   say "== znlsp_up end =="
   exit 0
 fi
+[ -f /data/adb/zygisksu/.abort_msg ] && say "[X] 新产生了 /data/adb/zygisksu/.abort_msg: $(cat /data/adb/zygisksu/.abort_msg 2>/dev/null)"
 
 say "== 失败，证据 =="
 [ -n "$LOGF" ] && tail -n +$((MARK+1)) "$LOGF" | grep -nE "starting server|sent service to bridge|no response|Connection refused|system restarted|not ready" | tail -30 >> "$LOG"

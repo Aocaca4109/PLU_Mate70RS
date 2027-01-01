@@ -32,6 +32,7 @@ grep -q lspbridge /proc/net/unix 2>/dev/null || { say "FAIL: 没有 lspbridge so
 say "socket: $(grep lspbridge /proc/net/unix | head -1)"
 
 LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
+OLD_LOGF="$LOGF"
 MARK=0
 [ -n "$LOGF" ] && MARK=$(wc -l < "$LOGF" 2>/dev/null)
 say "verbose=$LOGF mark=$MARK"
@@ -55,7 +56,10 @@ while [ $i -lt 60 ]; do
   LOGF=$(ls -t /data/adb/lspd/log/verbose_*.log 2>/dev/null | head -1)
   if [ -n "$LOGF" ]; then
     LINES=$(wc -l < "$LOGF" 2>/dev/null || echo 0)
-    if [ "$LINES" -lt "$MARK" ]; then MARK=0; fi
+    if [ "$LOGF" != "$OLD_LOGF" ] || [ "$LINES" -lt "$MARK" ]; then
+      MARK=0
+      OLD_LOGF="$LOGF"
+    fi
     if [ "$(tail -n +$((MARK+1)) "$LOGF" 2>/dev/null | grep -c 'sent service to bridge')" -gt 0 ]; then
       hit=1; break
     fi
