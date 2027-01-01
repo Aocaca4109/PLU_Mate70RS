@@ -36,6 +36,9 @@ const struct file_operations *ksu_uapi_v6_get_driver_fops(void);
 
 void ksu_v6_set_manager_appid(u32 uid);
 bool ksu_v6_try_bind_manager_appid(u32 uid);
+bool ksu_v6_try_bind_manager_appid_ex(u32 uid, bool is_finasu);
+bool ksu_v6_is_manager_uid_atomic(u32 uid);
+void ksu_v6_notify_uid_policy_changed(void);
 u32 ksu_v6_get_manager_appid(void);
 u32 ksu_v6_get_manager_appid_atomic(void);
 bool ksu_v6_is_privileged_uid(u32 uid);

@@ -63,6 +63,10 @@ extern "C" {
 #define KSU_GET_INFO_FLAG_LATE_LOAD	(1U << 2)
 #define KSU_GET_INFO_FLAG_PR_BUILD	(1U << 3)
 #define KSU_GET_INFO_FLAG_LKM_BUNDLED	(1U << 4)
+#define KSU_GET_INFO_FLAG_PREINIT	(1U << 5)
+#define KSU_GET_INFO_FLAG_HOOK_TRACEPOINT (1U << 6)
+#define KSU_GET_INFO_FLAG_HOOK_SUSFS_INLINE (1U << 7)
+#define KSU_GET_INFO_FLAG_HOOK_READY	(1U << 8)
 
 /*
  * Feature ID 枚举 (KSU_IOCTL_GET_FEATURE / KSU_IOCTL_SET_FEATURE)
@@ -79,7 +83,14 @@ extern "C" {
 #define KSU_FEATURE_SELINUX_HIDE	4U
 /* 5U 为历史 webview_zygote_umount 废弃占位 */
 #define KSU_FEATURE_SHELL_SU_ADB_ONLY	6U
-#define KSU_FEATURE_MAX			7U
+/* FinaSU 扩展 Feature ID 对齐 (uapi/feature.h) */
+#define KSU_FEATURE_FINA_DYNAMIC_MANAGER	5U
+#define KSU_FEATURE_FINA_AVC_SPOOF		6U
+#define KSU_FEATURE_FINA_SHELL_SU_ADB_ONLY	7U
+#define KSU_FEATURE_FINA_DYNAMIC_MGR_GRANTS	8U
+#define KSU_FEATURE_FINA_UTS_VIEW		9U
+#define KSU_FEATURE_FINA_MOUNT_VIEW_FILTER	10U
+#define KSU_FEATURE_MAX				11U
 
 /*
  * 事件上报 ID (KSU_IOCTL_REPORT_EVENT)
@@ -339,7 +350,41 @@ struct ksu_check_fastbootd_cmd {
 	ksu_u8_t in_fastbootd_rescue;
 };
 
-/* ioctl 命令号定义（与 libkernelsu.so / libksud.so 反汇编指令字逐一对应） */
+/*
+ * 18. GET_UID_POLICY_SNAPSHOT (24) & GET_UID_POLICY_EVENT_FD (25) — UAPI 7 标准
+ * 19. GET_FULL_VERSION (29 / compat 100) — FinaSU 完整驱动版本字符串
+ */
+struct ksu_uid_policy {
+	ksu_u32_t uid;
+	ksu_u8_t allow_su;
+	ksu_u8_t umount_modules;
+	ksu_u16_t reserved;
+};
+
+struct ksu_get_uid_policy_snapshot_cmd {
+	ksu_u64_t entries;
+	ksu_u64_t generation;
+	ksu_u32_t capacity;
+	ksu_u32_t count;
+	ksu_u32_t manager_appid;
+	ksu_u8_t default_umount_modules;
+	ksu_u8_t reserved[3];
+};
+
+struct ksu_get_uid_policy_event_fd_cmd {
+	ksu_u64_t generation;
+	ksu_u32_t flags;
+	ksu_u32_t reserved;
+};
+
+struct ksu_uid_policy_event {
+	ksu_u64_t generation;
+};
+
+struct ksu_get_full_version_cmd {
+	char version_full[64];
+};
+/* ioctl 命令号定义（与 libkernelsu.so / libksud.so / FinaSU uapi 逐一对应） */
 #define KSU_IOCTL_MAGIC			'K'
 
 #define KSU_IOCTL_GRANT_ROOT		_IOC(_IOC_NONE, KSU_IOCTL_MAGIC, 0x01, 0)
@@ -355,6 +400,7 @@ struct ksu_check_fastbootd_cmd {
 #define KSU_IOCTL_UID_GRANTED_ROOT	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x08, 0)
 #define KSU_IOCTL_UID_SHOULD_UMOUNT	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x09, 0)
 #define KSU_IOCTL_GET_MANAGER_APPID	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0a, 0)
+#define KSU_IOCTL_GET_MANAGER_APPID_RO	_IOC(_IOC_READ, KSU_IOCTL_MAGIC, 0x0a, 0)
 #define KSU_IOCTL_GET_APP_PROFILE	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0b, 0)
 #define KSU_IOCTL_SET_APP_PROFILE	_IOC(_IOC_WRITE, KSU_IOCTL_MAGIC, 0x0c, 0)
 #define KSU_IOCTL_GET_FEATURE		_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0d, 0)
@@ -370,6 +416,10 @@ struct ksu_check_fastbootd_cmd {
 #define KSU_IOCTL_LOOKUP_SYMBOLS	_IOW(KSU_IOCTL_MAGIC, 0x16, struct ksu_lookup_symbols_cmd)
 #define KSU_IOCTL_COMPAT_BATCH_V16	KSU_IOCTL_LOOKUP_SYMBOLS
 #define KSU_IOCTL_CHECK_FASTBOOTD_RESCUE	_IOC(_IOC_READ, KSU_IOCTL_MAGIC, 0x17, 0)
+#define KSU_IOCTL_GET_UID_POLICY_SNAPSHOT	_IOWR(KSU_IOCTL_MAGIC, 24, struct ksu_get_uid_policy_snapshot_cmd)
+#define KSU_IOCTL_GET_UID_POLICY_EVENT_FD	_IOW(KSU_IOCTL_MAGIC, 25, struct ksu_get_uid_policy_event_fd_cmd)
+#define KSU_IOCTL_GET_FULL_VERSION		_IOR(KSU_IOCTL_MAGIC, 29, struct ksu_get_full_version_cmd)
+#define KSU_IOCTL_GET_FULL_VERSION_COMPAT	_IOC(_IOC_READ, KSU_IOCTL_MAGIC, 100, 0)
 
 #ifdef __cplusplus
 }

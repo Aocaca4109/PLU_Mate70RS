@@ -20,6 +20,8 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
+#include <linux/wait.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -84,6 +86,18 @@ static_assert(sizeof(struct ksu_batch_cmd_v16) == 24,
 	      "ksu_batch_cmd_v16 大小必须为 24 字节");
 static_assert(sizeof(struct ksu_check_fastbootd_cmd) == 1,
 	      "ksu_check_fastbootd_cmd 大小必须为 1 字节");
+static_assert(sizeof(struct ksu_uid_policy) == 8,
+	      "ksu_uid_policy 大小必须为 8 字节");
+static_assert(sizeof(struct ksu_get_uid_policy_snapshot_cmd) == 32,
+	      "ksu_get_uid_policy_snapshot_cmd 大小必须为 32 字节");
+static_assert(offsetof(struct ksu_get_uid_policy_snapshot_cmd, manager_appid) == 24,
+	      "ksu_get_uid_policy_snapshot_cmd.manager_appid 偏移必须为 24");
+static_assert(sizeof(struct ksu_get_uid_policy_event_fd_cmd) == 16,
+	      "ksu_get_uid_policy_event_fd_cmd 大小必须为 16 字节");
+static_assert(sizeof(struct ksu_uid_policy_event) == 8,
+	      "ksu_uid_policy_event 大小必须为 8 字节");
+static_assert(sizeof(struct ksu_get_full_version_cmd) == 64,
+	      "ksu_get_full_version_cmd 大小必须为 64 字节");
 
 #define KSU_V6_MAX_PROFILES	256U
 #define KSU_V6_MAX_DISABLED	64U
@@ -97,10 +111,17 @@ static u64 ksu_feature_kernel_umount;
 static u64 ksu_feature_sulog;
 static u64 ksu_feature_shell_adb_only;
 static u32 ksu_event_flags;
+#define KSU_V6_MAX_MANAGERS	4U
 static u32 ksu_manager_appid;
+static u32 ksu_manager_appids[KSU_V6_MAX_MANAGERS];
+static bool ksu_manager_is_finasu[KSU_V6_MAX_MANAGERS];
+static u32 ksu_manager_count;
 static atomic_t ksu_fast_mgr_uid = ATOMIC_INIT(0);
+static atomic_t ksu_fast_mgr_uids[KSU_V6_MAX_MANAGERS];
 static atomic_t ksu_fast_su_compat = ATOMIC_INIT(1);
 static atomic_t ksu_fast_shell_adb_only = ATOMIC_INIT(0);
+static atomic64_t ksu_uid_policy_gen = ATOMIC64_INIT(1);
+static DECLARE_WAIT_QUEUE_HEAD(ksu_uid_policy_wq);
 
 struct ksu_disabled_entry {
 	pid_t tgid;
@@ -112,35 +133,103 @@ static struct ksu_disabled_entry ksu_escape_ring[KSU_V6_MAX_DISABLED];
 static u32 ksu_escape_head;
 static u32 ksu_escape_count;
 
+void ksu_v6_notify_uid_policy_changed(void)
+{
+	atomic64_inc(&ksu_uid_policy_gen);
+	wake_up_interruptible(&ksu_uid_policy_wq);
+}
+
+static bool ksu_v6_is_manager_uid_locked(u32 uid)
+{
+	u32 i;
+
+	if (uid == 0U)
+		return false;
+	if (ksu_manager_appid != 0U && uid == ksu_manager_appid)
+		return true;
+	for (i = 0U; i < ksu_manager_count; i++) {
+		if (ksu_manager_appids[i] == uid)
+			return true;
+	}
+	return false;
+}
+
+static bool ksu_v6_caller_is_finasu(void)
+{
+	u32 uid = from_kuid(&init_user_ns, current_uid());
+	u32 i;
+	bool hit = false;
+
+	mutex_lock(&ksu_v6_lock);
+	for (i = 0U; i < ksu_manager_count; i++) {
+		if (ksu_manager_appids[i] == uid) {
+			hit = ksu_manager_is_finasu[i];
+			break;
+		}
+	}
+	mutex_unlock(&ksu_v6_lock);
+	return hit;
+}
+
 void ksu_v6_set_manager_appid(u32 uid)
 {
 	mutex_lock(&ksu_v6_lock);
 	ksu_manager_appid = uid;
 	atomic_set(&ksu_fast_mgr_uid, (int)uid);
+	if (uid >= 10000U && !ksu_v6_is_manager_uid_locked(uid) &&
+	    ksu_manager_count < KSU_V6_MAX_MANAGERS) {
+		ksu_manager_appids[ksu_manager_count] = uid;
+		ksu_manager_is_finasu[ksu_manager_count] = false;
+		atomic_set(&ksu_fast_mgr_uids[ksu_manager_count], (int)uid);
+		ksu_manager_count++;
+	}
 	mutex_unlock(&ksu_v6_lock);
+	ksu_v6_notify_uid_policy_changed();
 }
 
 /*
- * 仅允许首次从未知状态 (0) 绑定真实管理器应用 UID (>= 10000)；
- * 一旦锁定后，拒绝其他非 root 进程通过伪造 argv[0] 覆盖抢占管理器身份。
+ * 支持官方 KernelSU (me.weishu.kernelsu) 与 FinaSU (me.yuki.fina / .pr)
+ * 最多 4 个受信任管理器 UID 共存，同时记录各自管理器类型以便 Feature ID 精确映射。
  */
-bool ksu_v6_try_bind_manager_appid(u32 uid)
+bool ksu_v6_try_bind_manager_appid_ex(u32 uid, bool is_finasu)
 {
 	bool bound = false;
+	bool changed = false;
+	u32 i;
 
 	if (uid < 10000U)
 		return false;
 
 	mutex_lock(&ksu_v6_lock);
-	if (ksu_manager_appid == 0U) {
-		ksu_manager_appid = uid;
-		atomic_set(&ksu_fast_mgr_uid, (int)uid);
+	for (i = 0U; i < ksu_manager_count; i++) {
+		if (ksu_manager_appids[i] == uid) {
+			if (is_finasu)
+				ksu_manager_is_finasu[i] = true;
+			bound = true;
+			break;
+		}
+	}
+	if (!bound && ksu_manager_count < KSU_V6_MAX_MANAGERS) {
+		ksu_manager_appids[ksu_manager_count] = uid;
+		ksu_manager_is_finasu[ksu_manager_count] = is_finasu;
+		atomic_set(&ksu_fast_mgr_uids[ksu_manager_count], (int)uid);
+		ksu_manager_count++;
+		if (ksu_manager_appid == 0U) {
+			ksu_manager_appid = uid;
+			atomic_set(&ksu_fast_mgr_uid, (int)uid);
+		}
 		bound = true;
-	} else if (ksu_manager_appid == uid) {
-		bound = true;
+		changed = true;
 	}
 	mutex_unlock(&ksu_v6_lock);
+	if (changed)
+		ksu_v6_notify_uid_policy_changed();
 	return bound;
+}
+
+bool ksu_v6_try_bind_manager_appid(u32 uid)
+{
+	return ksu_v6_try_bind_manager_appid_ex(uid, false);
 }
 
 u32 ksu_v6_get_manager_appid(void)
@@ -156,6 +245,25 @@ u32 ksu_v6_get_manager_appid(void)
 u32 ksu_v6_get_manager_appid_atomic(void)
 {
 	return (u32)atomic_read(&ksu_fast_mgr_uid);
+}
+
+bool ksu_v6_is_manager_uid_atomic(u32 uid)
+{
+	u32 i;
+	u32 mgr;
+
+	if (uid == 0U)
+		return false;
+	mgr = (u32)atomic_read(&ksu_fast_mgr_uid);
+	if (mgr != 0U && uid == mgr)
+		return true;
+	for (i = 0U; i < KSU_V6_MAX_MANAGERS; i++) {
+		u32 slot = (u32)atomic_read(&ksu_fast_mgr_uids[i]);
+
+		if (slot != 0U && slot == uid)
+			return true;
+	}
+	return false;
 }
 
 bool ksu_v6_su_compat_enabled_atomic(void)
@@ -282,6 +390,7 @@ void ksu_v6_import_profiles(const void *src, u32 count)
 		       cnt * sizeof(struct ksu_app_profile));
 	ksu_v6_profile_count = cnt;
 	mutex_unlock(&ksu_v6_lock);
+	ksu_v6_notify_uid_policy_changed();
 }
 
 bool ksu_v6_is_privileged_uid(u32 uid)
@@ -305,10 +414,8 @@ bool ksu_v6_is_privileged_uid(u32 uid)
 		    cur_euid, ksu_task_is_adb_shell(current) ? 1 : 0))
 		return false;
 
-	mutex_lock(&ksu_v6_lock);
-	mgr = ksu_manager_appid;
-	mutex_unlock(&ksu_v6_lock);
-	if (mgr != 0U && uid == mgr)
+	(void)mgr;
+	if (ksu_v6_is_manager_uid_atomic(uid))
 		return true;
 
 	mutex_lock(&ksu_allow_lock);
@@ -412,10 +519,8 @@ bool ksu_v6_caller_is_admin(void)
 	if (uid == 0U || euid == 0U)
 		return true;
 
-	mutex_lock(&ksu_v6_lock);
-	mgr = ksu_manager_appid;
-	mutex_unlock(&ksu_v6_lock);
-	return (mgr != 0U && uid == mgr);
+	(void)mgr;
+	return ksu_v6_is_manager_uid_atomic(uid);
 }
 
 static struct ksu_app_profile *ksu_find_profile_locked(const char *key)
@@ -437,7 +542,9 @@ static int ksu_handle_get_info(void __user *uarg, bool legacy_12b)
 
 	memset(&info, 0, sizeof(info));
 	info.version = KSU_KERNEL_VER_CODE;
-	info.flags = KSU_GET_INFO_FLAG_LKM | KSU_GET_INFO_FLAG_LATE_LOAD;
+	info.flags = KSU_GET_INFO_FLAG_LKM | KSU_GET_INFO_FLAG_LATE_LOAD |
+		     KSU_GET_INFO_FLAG_HOOK_TRACEPOINT |
+		     KSU_GET_INFO_FLAG_HOOK_READY;
 	if (ksu_v6_caller_is_admin())
 		info.flags |= KSU_GET_INFO_FLAG_MANAGER;
 	info.features = KSU_FEATURE_MAX - 1U;
@@ -576,6 +683,7 @@ int ksu_v6_handle_set_app_profile_user(void __user *uarg)
 		mutex_unlock(&ksu_allow_lock);
 	}
 	ksu_allowlist_store_schedule_save();
+	ksu_v6_notify_uid_policy_changed();
 
 	kfree(req);
 	return ret;
@@ -584,6 +692,7 @@ int ksu_v6_handle_set_app_profile_user(void __user *uarg)
 static int ksu_handle_get_feature(void __user *uarg)
 {
 	struct ksu_get_feature_cmd cmd;
+	bool is_finasu = ksu_v6_caller_is_finasu();
 
 	if (copy_from_user(&cmd, uarg, sizeof(cmd)))
 		return -EFAULT;
@@ -603,13 +712,27 @@ static int ksu_handle_get_feature(void __user *uarg)
 		cmd.supported = 1U;
 		break;
 	case KSU_FEATURE_SHELL_SU_ADB_ONLY:
+		/* 官方 KernelSU v3.3.2 中 id=6 为 shell_su_adb_only；FinaSU 中 id=6 为 avc_spoof */
+		if (is_finasu) {
+			cmd.value = 0ULL;
+			cmd.supported = 0U;
+		} else {
+			cmd.value = ksu_feature_shell_adb_only;
+			cmd.supported = 1U;
+		}
+		break;
+	case KSU_FEATURE_FINA_SHELL_SU_ADB_ONLY:
 		cmd.value = ksu_feature_shell_adb_only;
 		cmd.supported = 1U;
 		break;
 	case KSU_FEATURE_ADB_ROOT:
 	case KSU_FEATURE_SELINUX_HIDE:
+	case KSU_FEATURE_FINA_DYNAMIC_MANAGER:
+	case KSU_FEATURE_FINA_DYNAMIC_MGR_GRANTS:
+	case KSU_FEATURE_FINA_UTS_VIEW:
+	case KSU_FEATURE_FINA_MOUNT_VIEW_FILTER:
 	default:
-		/* 内核开启 HKIP_SELINUX_PROT=y，绝不提供隐藏或篡改 SELinux 能力 */
+		/* 内核开启 HKIP_SELINUX_PROT=y，不支持隐藏/伪造 SELinux 或未启用的扩展特性 */
 		cmd.value = 0ULL;
 		cmd.supported = 0U;
 		break;
@@ -624,6 +747,8 @@ static int ksu_handle_get_feature(void __user *uarg)
 static int ksu_handle_set_feature(void __user *uarg)
 {
 	struct ksu_set_feature_cmd cmd;
+	bool is_finasu = ksu_v6_caller_is_finasu();
+	bool policy_changed = false;
 	int ret = 0;
 
 	if (!ksu_v6_caller_is_admin())
@@ -640,12 +765,21 @@ static int ksu_handle_set_feature(void __user *uarg)
 		break;
 	case KSU_FEATURE_KERNEL_UMOUNT:
 		ksu_feature_kernel_umount = cmd.value ? 1ULL : 0ULL;
+		policy_changed = true;
 		break;
 	case KSU_FEATURE_SULOG:
 		ksu_feature_sulog = cmd.value ? 1ULL : 0ULL;
 		ksu_sulog_set_enabled(cmd.value != 0ULL);
 		break;
 	case KSU_FEATURE_SHELL_SU_ADB_ONLY:
+		if (is_finasu) {
+			ret = -EOPNOTSUPP;
+		} else {
+			ksu_feature_shell_adb_only = cmd.value ? 1ULL : 0ULL;
+			atomic_set(&ksu_fast_shell_adb_only, cmd.value ? 1 : 0);
+		}
+		break;
+	case KSU_FEATURE_FINA_SHELL_SU_ADB_ONLY:
 		ksu_feature_shell_adb_only = cmd.value ? 1ULL : 0ULL;
 		atomic_set(&ksu_fast_shell_adb_only, cmd.value ? 1 : 0);
 		break;
@@ -656,6 +790,8 @@ static int ksu_handle_set_feature(void __user *uarg)
 		break;
 	}
 	mutex_unlock(&ksu_v6_lock);
+	if (policy_changed)
+		ksu_v6_notify_uid_policy_changed();
 	return ret;
 }
 
@@ -712,6 +848,228 @@ static int ksu_handle_lookup_symbols(void __user *uarg)
 	return (int)found;
 }
 
+
+/* ---------------- UAPI 7 UID Policy Snapshot & Event FD + FinaSU Full Version ---------------- */
+
+struct ksu_uid_policy_reader {
+	struct mutex read_mutex;
+	atomic64_t generation;
+};
+
+static bool ksu_uid_policy_reader_ready(struct ksu_uid_policy_reader *r)
+{
+	return (u64)atomic64_read(&ksu_uid_policy_gen) !=
+	       (u64)atomic64_read(&r->generation);
+}
+
+static ssize_t ksu_uid_policy_read(struct file *filp, char __user *buf,
+				   size_t count, loff_t *ppos)
+{
+	struct ksu_uid_policy_reader *r = filp->private_data;
+	struct ksu_uid_policy_event ev;
+	int ret;
+
+	(void)ppos;
+	if (!r || !buf)
+		return -EINVAL;
+	if (count == 0U)
+		return 0;
+	if (count < sizeof(ev))
+		return -EINVAL;
+
+	if (filp->f_flags & O_NONBLOCK) {
+		if (!mutex_trylock(&r->read_mutex))
+			return -EAGAIN;
+	} else {
+		ret = mutex_lock_interruptible(&r->read_mutex);
+		if (ret)
+			return ret;
+	}
+
+	while (!ksu_uid_policy_reader_ready(r)) {
+		if (filp->f_flags & O_NONBLOCK) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		ret = wait_event_interruptible(ksu_uid_policy_wq,
+					       ksu_uid_policy_reader_ready(r));
+		if (ret)
+			goto out;
+	}
+
+	ev.generation = (u64)atomic64_read(&ksu_uid_policy_gen);
+	if (copy_to_user(buf, &ev, sizeof(ev))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	atomic64_set(&r->generation, (s64)ev.generation);
+	ret = (int)sizeof(ev);
+out:
+	mutex_unlock(&r->read_mutex);
+	return ret;
+}
+
+static __poll_t ksu_uid_policy_poll(struct file *filp, poll_table *wait)
+{
+	struct ksu_uid_policy_reader *r = filp->private_data;
+
+	poll_wait(filp, &ksu_uid_policy_wq, wait);
+	if (r && ksu_uid_policy_reader_ready(r))
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
+}
+
+static int ksu_uid_policy_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	kfree(filp->private_data);
+	return 0;
+}
+
+static const struct file_operations ksu_uid_policy_fops = {
+	.owner		= THIS_MODULE,
+	.llseek		= noop_llseek,
+	.read		= ksu_uid_policy_read,
+	.poll		= ksu_uid_policy_poll,
+	.release	= ksu_uid_policy_release,
+};
+
+static int ksu_handle_get_uid_policy_event_fd(void __user *uarg)
+{
+	struct ksu_get_uid_policy_event_fd_cmd cmd;
+	struct ksu_uid_policy_reader *r;
+	int fd;
+
+	if (!ksu_v6_caller_is_privileged())
+		return -EPERM;
+
+	if (copy_from_user(&cmd, uarg, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.flags != 0U || cmd.reserved != 0U ||
+	    cmd.generation > (u64)atomic64_read(&ksu_uid_policy_gen))
+		return -EINVAL;
+
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	mutex_init(&r->read_mutex);
+	atomic64_set(&r->generation, (s64)cmd.generation);
+
+	fd = anon_inode_getfd("[ksu_uid_policy]", &ksu_uid_policy_fops, r,
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		kfree(r);
+	return fd;
+}
+
+static void ksu_snapshot_upsert(struct ksu_uid_policy *arr, u32 *cnt, u32 cap,
+				u32 uid, u8 allow_su, u8 umount_modules)
+{
+	u32 i;
+
+	if (uid == 9999U)
+		return;
+	for (i = 0U; i < *cnt; i++) {
+		if (arr[i].uid == uid) {
+			arr[i].allow_su = allow_su;
+			arr[i].umount_modules = umount_modules;
+			return;
+		}
+	}
+	if (*cnt < cap) {
+		arr[*cnt].uid = uid;
+		arr[*cnt].allow_su = allow_su;
+		arr[*cnt].umount_modules = umount_modules;
+		arr[*cnt].reserved = 0U;
+	}
+	(*cnt)++;
+}
+
+static int ksu_handle_get_uid_policy_snapshot(void __user *uarg)
+{
+	struct ksu_get_uid_policy_snapshot_cmd cmd;
+	struct ksu_uid_policy *tmp;
+	const u32 max_total = KSU_PLU_STORE_MAX_UIDS + KSU_V6_MAX_PROFILES;
+	u32 total = 0U;
+	u32 i;
+	int ret = 0;
+
+	if (!ksu_v6_caller_is_privileged())
+		return -EPERM;
+
+	if (copy_from_user(&cmd, uarg, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.reserved[0] || cmd.reserved[1] || cmd.reserved[2])
+		return -EINVAL;
+
+	tmp = kmalloc_array(max_total, sizeof(*tmp), GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	/* 保持固定锁顺序：先 ksu_v6_lock 后 ksu_allow_lock */
+	mutex_lock(&ksu_v6_lock);
+	mutex_lock(&ksu_allow_lock);
+
+	cmd.generation = (u64)atomic64_read(&ksu_uid_policy_gen);
+	cmd.manager_appid = ksu_manager_appid ? ksu_manager_appid : 0xffffffffU;
+	cmd.default_umount_modules = ksu_feature_kernel_umount ? 1U : 0U;
+
+	for (i = 0U; i < ksu_allow_count; i++) {
+		ksu_snapshot_upsert(tmp, &total, max_total,
+				    ksu_allow_uids[i], 1U, 0U);
+	}
+	for (i = 0U; i < ksu_v6_profile_count; i++) {
+		const struct ksu_app_profile *p = &ksu_v6_profiles[i];
+		u32 puid;
+		u8 allow;
+		u8 umount;
+
+		if (p->current_uid < 0)
+			continue;
+		puid = (u32)p->current_uid;
+		allow = p->allow_su ? 1U : 0U;
+		if (allow)
+			umount = 0U;
+		else if (p->nrp_config.use_default)
+			umount = cmd.default_umount_modules;
+		else
+			umount = p->nrp_config.profile.umount_modules ? 1U : 0U;
+		ksu_snapshot_upsert(tmp, &total, max_total, puid, allow, umount);
+	}
+
+	mutex_unlock(&ksu_allow_lock);
+	mutex_unlock(&ksu_v6_lock);
+
+	cmd.count = total;
+	if (cmd.capacity < total) {
+		ret = -ENOSPC;
+	} else if (total > 0U) {
+		if (!cmd.entries ||
+		    copy_to_user((void __user *)(uintptr_t)cmd.entries, tmp,
+				 total * sizeof(*tmp)))
+			ret = -EFAULT;
+	}
+
+	kfree(tmp);
+
+	if ((ret == 0 || ret == -ENOSPC) && copy_to_user(uarg, &cmd, sizeof(cmd)))
+		ret = -EFAULT;
+	return ret;
+}
+
+static int ksu_handle_get_full_version(void __user *uarg, size_t out_sz)
+{
+	char ver[256];
+
+	memset(ver, 0, sizeof(ver));
+	strscpy(ver, "3.3.2-plu-finasu", sizeof(ver));
+	if (out_sz > sizeof(ver))
+		out_sz = sizeof(ver);
+	if (copy_to_user(uarg, ver, out_sz))
+		return -EFAULT;
+	return 0;
+}
 static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 				   unsigned long arg)
 {
@@ -799,7 +1157,8 @@ static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
-	case KSU_IOCTL_GET_MANAGER_APPID: {
+	case KSU_IOCTL_GET_MANAGER_APPID:
+	case KSU_IOCTL_GET_MANAGER_APPID_RO: {
 		struct ksu_get_manager_appid_cmd req;
 
 		req.appid = ksu_v6_get_manager_appid();
@@ -850,6 +1209,14 @@ static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	case KSU_IOCTL_LOOKUP_SYMBOLS:
 		return ksu_handle_lookup_symbols(uarg);
+	case KSU_IOCTL_GET_UID_POLICY_SNAPSHOT:
+		return ksu_handle_get_uid_policy_snapshot(uarg);
+	case KSU_IOCTL_GET_UID_POLICY_EVENT_FD:
+		return ksu_handle_get_uid_policy_event_fd(uarg);
+	case KSU_IOCTL_GET_FULL_VERSION:
+		return ksu_handle_get_full_version(uarg, sizeof(struct ksu_get_full_version_cmd));
+	case KSU_IOCTL_GET_FULL_VERSION_COMPAT:
+		return ksu_handle_get_full_version(uarg, 255U);
 	default:
 		return -ENOTTY;
 	}

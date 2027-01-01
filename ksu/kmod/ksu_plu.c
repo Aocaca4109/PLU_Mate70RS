@@ -178,6 +178,7 @@ void ksu_replace_allowlist_from_store(const u32 *uids, u32 count)
 	ksu_allow_count = cnt;
 	ksu_sync_fast_allowlist_locked();
 	mutex_unlock(&ksu_allow_lock);
+	ksu_v6_notify_uid_policy_changed();
 }
 
 bool ksu_uid_allowed_locked(u32 uid)
@@ -204,8 +205,8 @@ bool ksu_uid_allowed_atomic(u32 uid)
 	if (uid == 0U)
 		return true;
 
-	mgr = ksu_v6_get_manager_appid_atomic();
-	if (mgr != 0U && uid == mgr)
+	(void)mgr;
+	if (ksu_v6_is_manager_uid_atomic(uid))
 		return true;
 
 	spin_lock_irqsave(&ksu_fast_allow_lock, flags);
@@ -236,6 +237,7 @@ int ksu_add_uid_locked(u32 uid)
 	ksu_allow_uids[ksu_allow_count++] = uid;
 	ksu_sync_fast_allowlist_locked();
 	ksu_allowlist_store_schedule_save();
+	ksu_v6_notify_uid_policy_changed();
 	return 0;
 }
 

@@ -16,12 +16,13 @@
    - 基于 PLU `vmlinux.elf` 生成 `Module.symvers`（13604 条导出符号 + CRC）；
    - 使用 clang 15.0.7 与 208 内核配置准备 kbuild；
    - 通过 `KCFLAGS="-DCONFIG_MPAM=1"` 对齐 PLU `task_struct` 的 8 字节布局差异（`tasks@0x868`、`pid@0x978`、`real_cred@0xb50`、`cred@0xb58`、`comm@0xb68`、`pi_lock@0xc48`、`pi_blocked_on@0xc88` 等编译期静态断言全部通过）；
-   - `kernelsu.ko` vermagic 匹配，94 个未定义符号全部命中，CFI typeid 与目标内核一致。
+   - `kernelsu.ko` vermagic 匹配，97 个未定义符号全部命中，CFI typeid 与目标内核一致；完整支持 UAPI 7 `ioctl 24/25`（UID 策略快照与事件 FD）、`GET_FULL_VERSION` 与多管理器共存。
 2. **模块加载路径**：`g182a` 基于 `CVE-2026-43499` 获取内核写权限与 root daemon，再通过 `__mod` 命令临时将 `sig_enforce`（`0xffffffc01388cf68 + slide`）置 0 → `finit_module` → 恢复。最小探针 `plu_probe.ko` 与 `kernelsu.ko` 均加载通过。
-3. **KernelSU Manager v3.3.2（`me.weishu.kernelsu`）激活**：
-   - 官方 Manager 通过 `nativeLibraryDir/libksud.so debug su` 启动 root shell；应用进程 seccomp 禁止 reboot magic 握手，早期 glibc 启动器会被 SIGSYS 终止；
-   - 将 Manager 的 `libksud.so` 替换为**纯裸 syscall raw launcher**（无 libc，通过 `prctl(0xDEADBEEF, 100, &fd)` 获取 `[ksu_driver]` fd，清除 CLOEXEC 后 `execve` 同目录 `ksud.real`），并将 `ksud.real` 放置于 Manager `lib/arm64/` 同目录；
-   - Manager 超级用户与模块页面均正常可用。
+3. **双管理器激活：KernelSU Manager v3.3.2（`me.weishu.kernelsu`）+ FinaSU v2.3.1+（`me.yuki.fina` / `me.yuki.fina.pr`）**：
+   - 管理器通过 `nativeLibraryDir/libksud.so debug su` 启动 root shell；应用进程 seccomp 禁止 reboot magic 握手，早期 glibc 启动器会被 SIGSYS 终止；
+   - 将管理器的 `libksud.so` 替换为**通用纯裸 syscall raw launcher**（无 libc，自动从 `/proc/self/exe` 识别宿主包名并通过 `prctl(0xDEADBEEF, 100, &fd)` 获取 `[ksu_driver]` fd，清除 CLOEXEC 后 `execve` 同目录 `ksud.real`）；
+   - 官方 KernelSU Manager 与 FinaSU 可同时共存激活，超级用户、模块页面与 Hook 状态（`Tracepoint Syscall Redirect`）均已真机验证通过；
+   - **适配 FinaSU**：安装上游 [LyraVoid/FinaSU](https://github.com/LyraVoid/FinaSU) Release APK 后，运行 `scripts/patch_finasu.sh`（或直接运行 `plu.bat` 菜单 `[9] 配置管理器`，`patch_libksud.sh` 会自动检测并保留 FinaSU 自带原版 `libksud.so` 为同目录 `ksud.real`）。
 4. **用户态 `su` 与权限环境修复**：
    - 原 glibc static `su` 在应用域会被 seccomp 终止，改用 **musl static** 编译的 `su_plu`；
    - 补丁：`su 0 source <script>` 等位置参数命令改走 `sh -c`（兼容第三方 root 管理器调用习惯）；
@@ -43,7 +44,8 @@
 - `host/`：`plu.bat`（Windows 一键工具）、`plu.sh`（Linux/macOS 一键工具）
 - `scripts/`：设备侧脚本
   - `setup_ksu.sh`：建立 `/data/adb/ksu` 布局，部署 `ksud`/`ksud.real`/`su` 与 `/data/adb/ksud` 软链
-  - `patch_libksud.sh`：向 Manager lib 目录部署 `ksud.real`，并将 `libksud.so` 替换为 raw launcher（**Manager 更新后需重跑**）
+  - `patch_libksud.sh`：向官方 Manager lib 目录部署 `ksud.real` 并替换为通用 raw launcher，若检测到 FinaSU 已安装则一并完成适配（**管理器更新后需重跑**）
+  - `patch_finasu.sh`：单独为 FinaSU（`me.yuki.fina` / `me.yuki.fina.pr`）部署通用 raw launcher 并保留其原版 `libksud.so` 为同目录 `ksud.real`
   - `fix_ksu_perm.sh` / `fix_app_perm.sh`：配置模块托管策略副本的 `permissive_domains`
   - `restore_su_env.sh`：硬重启后修复 `/data/adb` 权限与 SELinux 标签、部署 `/data/adb/su`、放行 shell allowlist 与 permissive 域
   - `znlsp_up.sh` / `zn_up.sh` / `lsp_up.sh`：Zygisk Next 与 LSPosed 拉起脚本
@@ -155,16 +157,16 @@ adb shell sh /data/local/tmp/recover_after_reboot.sh
   adb shell /data/adb/su -c "sh /data/local/tmp/verify_lsp.sh <模块名>"
   ```
   检查三项：`zn-daemon`/`lspd`/`system_server` 均存活；最新 `verbose_*.log` 在最后一次 `starting server` 或 `system restarted` 之后存在 `sent service to bridge` 且无后续 `no response from bridge`；传入模块名时额外检索 `modules_*.log`。上述脚本均输出 `RESULT=OK` / `RESULT=FAIL` 供宿主机脚本判定结果。
-- 已知日志现象：Zygisk Next 日志中的 `ksu CMD_GET_MANAGER_APPID failed with 25` 属于未实现该 prctl 子命令，不影响功能。
+- 内核模块已实现 UAPI 7 `KSU_IOCTL_GET_UID_POLICY_SNAPSHOT` (24)、`KSU_IOCTL_GET_UID_POLICY_EVENT_FD` (25) 及 `_IOR` 版 `KSU_IOCTL_GET_MANAGER_APPID` (`0x80004b0a`)，兼容 Zygisk Next `1.5.4+` 并消除旧版 `CMD_GET_MANAGER_APPID failed with 25` 日志。
 
 ---
 
 ## 安全前提与已知限制
 
-1. **Manager 身份绑定**：当前内核模块在首次握手时通过进程 `argv[0]`（`mm->arg_start`）绑定 `ksu_manager_appid`，未做 APK 签名校验。**加载 `kernelsu.ko` 后请尽快打开官方 KernelSU Manager 完成 UID 锁定**。
+1. **Manager 身份绑定**：当前内核模块在首次握手时通过进程 `argv[0]`（`mm->arg_start`）识别固定白名单包名（`me.weishu.kernelsu`、`me.yuki.fina`、`me.yuki.fina.pr`，最多 4 槽共存），未做 APK 签名校验且不开放任意第三方动态注册。**加载 `kernelsu.ko` 后请尽快打开官方 KernelSU Manager 或 FinaSU 完成 UID 绑定**。
 2. **SELinux 策略托管边界**：目标内核启用了 `CONFIG_HKIP_SELINUX_PROT=y`，本模块**不修改原厂 PRMEM 只读策略池**，而是通过内核模块托管的策略副本替换 `selinux_state.policy` 指针来放宽指定域；执行 `fix_app_perm.sh` 后 `untrusted_app` 系列域将处于 permissive 状态以兼容第三方 Root 应用，请自行评估设备安全边界。
 3. **Seccomp 清理权衡**：为兼容 KCFI 且不调用未导出的 `seccomp_filter_release`，在应用进程提权清除 seccomp 时会直接清空 `current->seccomp.filter`，高频提权存在少量内核内存不回收（硬重启即释放，适合临时 Root 场景）。
-4. **启动器调试日志**：`libksud_launcher_raw` 会向 `/data/user/0/me.weishu.kernelsu/ksu_launcher.log`（回退 `/data/local/tmp/ksu_launcher.log`）追加记录少量启动信息。
+4. **启动器调试日志**：`libksud_launcher_raw` 会按当前宿主包名向 `/data/user/0/<pkg>/ksu_launcher.log`（回退 `/data/local/tmp/ksu_launcher.log`）追加记录少量启动信息。
 
 ---
 
@@ -192,9 +194,9 @@ musl-gcc -O2 -static -Wall -Wextra -I<plu_ksu_dir> -I<su_client_dir> -o su_plu s
 ## 关键产物 SHA-256
 
 - `exploit/g182a`: `f1435230afa3c2e7f4cfc641100d8d57c3b60cb25690e82298832ffafbfd45b7`
-- `kernelsu.ko`: `529ddefbcef529f0ea073860a475078f38145147263d6a972c3ce320e4c6aa30`
+- `kernelsu.ko`: `786add20e043c8e86c7f647b9f9af346c6dd4791351bb8d0309e2cd83560ce39`
 - `plu_probe.ko`: `8873e54d5008bdac39f66d96f40902e28da4f1e22e82d828253f89d189578d33`
-- `libksud_launcher_raw`: `396fcf13fc48a6964fa7071a8ab09687e0b557ff76cf4268146a6713edfe65a3`
+- `libksud_launcher_raw`: `483cfc32a9aeb1f296a71467b87b22ae73a05024f40198f5bb8786d1d5a16678`
 - `su_plu`: `407a6e9e98f1206b2c51919f61370be5c92a46858cf36c0317c74996a8f02919`
 - `KernelSU.apk` (v3.3.2, uapi 7): `6ec8cf9be90b88328e9298702b43be42c1d12f8843c34dddf8de6bee38115790`
 - `ksud.real` (aarch64-linux-android): `6f8bea8ebd31517fa78b0f49855d2eec1505d4bc9891fc1e565d760a3d12833c`

@@ -69,7 +69,9 @@ static_assert(offsetof(struct mm_struct, arg_end) == 0x198,
 static_assert(offsetof(struct pt_regs, sp) == 0xf8,
 	      "struct pt_regs.sp 偏移不匹配 ARM64 ABI (0xf8)");
 
-#define KSU_MANAGER_PKG_NAME	"me.weishu.kernelsu"
+#define KSU_MANAGER_PKG_NAME		"me.weishu.kernelsu"
+#define KSU_FINASU_PKG_NAME		"me.yuki.fina"
+#define KSU_FINASU_PR_PKG_NAME		"me.yuki.fina.pr"
 
 static char ksu_su_target_path[64] = "/data/adb/su";
 module_param_string(su_path, ksu_su_target_path, sizeof(ksu_su_target_path), 0600);
@@ -123,7 +125,16 @@ static int ksu_ensure_driver_fd(bool cloexec)
 	return fd;
 }
 
-static bool ksu_is_manager_cmdline(void)
+static bool ksu_match_pkg_name(const char *buf, const char *pkg, size_t pkg_len)
+{
+	if (strcmp(buf, pkg) == 0)
+		return true;
+	if (strncmp(buf, pkg, pkg_len) == 0 && buf[pkg_len] == ':')
+		return true;
+	return false;
+}
+
+static bool ksu_is_manager_cmdline(bool *out_is_finasu)
 {
 	struct mm_struct *mm = READ_ONCE(current->mm);
 	unsigned long arg_start;
@@ -131,6 +142,8 @@ static bool ksu_is_manager_cmdline(void)
 	unsigned long len;
 	char buf[64];
 
+	if (out_is_finasu)
+		*out_is_finasu = false;
 	if (!mm)
 		return false;
 
@@ -151,10 +164,16 @@ static bool ksu_is_manager_cmdline(void)
 		return false;
 	buf[sizeof(buf) - 1U] = '\0';
 
-	if (strcmp(buf, KSU_MANAGER_PKG_NAME) == 0)
+	if (ksu_match_pkg_name(buf, KSU_FINASU_PKG_NAME,
+			       sizeof(KSU_FINASU_PKG_NAME) - 1U) ||
+	    ksu_match_pkg_name(buf, KSU_FINASU_PR_PKG_NAME,
+			       sizeof(KSU_FINASU_PR_PKG_NAME) - 1U)) {
+		if (out_is_finasu)
+			*out_is_finasu = true;
 		return true;
-	if (strncmp(buf, KSU_MANAGER_PKG_NAME ":",
-		    sizeof(KSU_MANAGER_PKG_NAME)) == 0)
+	}
+	if (ksu_match_pkg_name(buf, KSU_MANAGER_PKG_NAME,
+			       sizeof(KSU_MANAGER_PKG_NAME) - 1U))
 		return true;
 
 	return false;
@@ -162,11 +181,13 @@ static bool ksu_is_manager_cmdline(void)
 
 static bool ksu_caller_authorized(u32 uid, u32 euid)
 {
+	bool is_finasu = false;
+
 	if (ksu_v6_escape_disabled_atomic())
 		return false;
 
-	if (ksu_is_manager_cmdline()) {
-		if (uid == 0U || ksu_v6_try_bind_manager_appid(uid))
+	if (ksu_is_manager_cmdline(&is_finasu)) {
+		if (uid == 0U || ksu_v6_try_bind_manager_appid_ex(uid, is_finasu))
 			return true;
 	}
 	if (uid == 0U || euid == 0U)
@@ -202,7 +223,9 @@ static void ksu_handle_prctl_work(const struct ksu_syscall_work_args *args,
 		 */
 		u32 ver = KSU_KERNEL_VER_CODE;
 		u32 flags = KSU_GET_INFO_FLAG_LKM |
-			    KSU_GET_INFO_FLAG_LATE_LOAD;
+			    KSU_GET_INFO_FLAG_LATE_LOAD |
+			    KSU_GET_INFO_FLAG_HOOK_TRACEPOINT |
+			    KSU_GET_INFO_FLAG_HOOK_READY;
 
 		if (ksu_v6_caller_is_admin())
 			flags |= KSU_GET_INFO_FLAG_MANAGER;
