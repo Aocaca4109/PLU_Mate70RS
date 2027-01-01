@@ -298,6 +298,8 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 %ADB% push "%SRC%\scripts\patch_libksud.sh" "%PKG%/patch_libksud.sh" >nul
 if errorlevel 1 exit /b 1
+%ADB% push "%SRC%\scripts\patch_finasu.sh" "%PKG%/patch_finasu.sh" >nul
+if errorlevel 1 exit /b 1
 %ADB% push "%SRC%\scripts\zn_up.sh" "%PKG%/zn_up.sh" >nul
 if errorlevel 1 exit /b 1
 %ADB% push "%SRC%\scripts\lsp_up.sh" "%PKG%/lsp_up.sh" >nul

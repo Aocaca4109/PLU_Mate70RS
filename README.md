@@ -22,7 +22,10 @@
    - 管理器通过 `nativeLibraryDir/libksud.so debug su` 启动 root shell；应用进程 seccomp 禁止 reboot magic 握手，早期 glibc 启动器会被 SIGSYS 终止；
    - 将管理器的 `libksud.so` 替换为**通用纯裸 syscall raw launcher**（无 libc，自动从 `/proc/self/exe` 识别宿主包名并通过 `prctl(0xDEADBEEF, 100, &fd)` 获取 `[ksu_driver]` fd，清除 CLOEXEC 后 `execve` 同目录 `ksud.real`）；
    - 官方 KernelSU Manager 与 FinaSU 可同时共存激活，超级用户、模块页面与 Hook 状态（`Tracepoint Syscall Redirect`）均已真机验证通过；
-   - **适配 FinaSU**：安装上游 [LyraVoid/FinaSU](https://github.com/LyraVoid/FinaSU) Release APK 后，运行 `scripts/patch_finasu.sh`（或直接运行 `plu.bat` 菜单 `[9] 配置管理器`，`patch_libksud.sh` 会自动检测并保留 FinaSU 自带原版 `libksud.so` 为同目录 `ksud.real`）。
+   - **适配 FinaSU**：安装上游 [LyraVoid/FinaSU](https://github.com/LyraVoid/FinaSU) Release APK 后，可直接运行 `plu.bat` 菜单 `[9] 配置管理器`（或 `./host/plu.sh manager`，`patch_libksud.sh` 会自动检测并一并适配 FinaSU，保留其原版 `libksud.so` 为同目录 `ksud.real`）；若仅单独适配 FinaSU，在已完成推送后执行：
+     ```sh
+     adb shell /data/adb/su -c "sh /data/local/tmp/PLU_test/patch_finasu.sh"
+     ```
 4. **用户态 `su` 与权限环境修复**：
    - 原 glibc static `su` 在应用域会被 seccomp 终止，改用 **musl static** 编译的 `su_plu`；
    - 补丁：`su 0 source <script>` 等位置参数命令改走 `sh -c`（兼容第三方 root 管理器调用习惯）；
@@ -85,7 +88,7 @@ set SERIAL=<YOUR_SERIAL> && plu.bat status
 ADB=adb SERIAL=<YOUR_SERIAL> ./host/plu.sh all
 ```
 
-- 支持子命令：`push`、`exploit`、`load`、`su`、`zygisk`、`lsposed`、`znlsp`、`status`、`all`。
+- 支持子命令：`push`、`exploit`、`load`、`su`、`zygisk`、`lsposed`、`znlsp`、`manager`、`status`、`all`。
 - 支持环境变量：`SRC`（仓库根目录，默认脚本上一级）、`PKG_DIR`（设备侧目录，默认 `/data/local/tmp/PLU_test`）。
 - 仅需本地安装 `adb`（Android platform-tools），仓内已包含编译好的 arm64 产物，无需重新交叉编译。
 

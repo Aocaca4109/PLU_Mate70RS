@@ -22,10 +22,13 @@ cmd_push() {
   push "$SRC/ksu/build/kernelsu.ko" "$PKG_DIR/kernelsu.ko"
   push "$SRC/ksu/userspace/su_plu" "$PKG_DIR/su_plu"
   push "$SRC/ksu/build/ksud.real" "$PKG_DIR/ksud.real"
+  push "$SRC/ksu/userspace/libksud_launcher_raw" "$PKG_DIR/libksud_launcher"
   push "$SRC/scripts/restore_su_env.sh" "$PKG_DIR/restore_su_env.sh"
   push "$SRC/scripts/fix_ksu_perm.sh" "$PKG_DIR/fix_ksu_perm.sh"
   push "$SRC/scripts/fix_app_perm.sh" "$PKG_DIR/fix_app_perm.sh"
   push "$SRC/scripts/setup_ksu.sh" "$PKG_DIR/setup_ksu.sh"
+  push "$SRC/scripts/patch_libksud.sh" "$PKG_DIR/patch_libksud.sh"
+  push "$SRC/scripts/patch_finasu.sh" "$PKG_DIR/patch_finasu.sh"
   push "$SRC/scripts/znlsp_up.sh" "$PKG_DIR/znlsp_up.sh"
   push "$SRC/scripts/zn_up.sh" "$PKG_DIR/zn_up.sh"
   push "$SRC/scripts/lsp_up.sh" "$PKG_DIR/lsp_up.sh"
@@ -33,8 +36,18 @@ cmd_push() {
   push "$SRC/scripts/recover_after_reboot.sh" "$PKG_DIR/recover_after_reboot.sh"
   push "$SRC/scripts/diag_lsp_bridge.sh" "$PKG_DIR/diag_lsp_bridge.sh"
   push "$SRC/scripts/diag_modules.sh" "$PKG_DIR/diag_modules.sh"
-  run chmod 755 "$PKG_DIR/g182a" "$PKG_DIR/su_plu" "$PKG_DIR/ksud.real" "$PKG_DIR"/*.sh
+  run chmod 755 "$PKG_DIR/g182a" "$PKG_DIR/su_plu" "$PKG_DIR/ksud.real" "$PKG_DIR/libksud_launcher" "$PKG_DIR"/*.sh
   echo "pushed to $PKG_DIR"
+}
+
+cmd_manager() {
+  "${ADB[@]}" install -r "$SRC/ksu/build/KernelSU.apk"
+  push "$SRC/ksu/userspace/libksud_launcher_raw" /data/local/tmp/libksud_launcher
+  push "$SRC/ksu/build/ksud.real" /data/local/tmp/ksud.real
+  push "$SRC/scripts/patch_libksud.sh" /data/local/tmp/patch_libksud.sh
+  push "$SRC/scripts/patch_finasu.sh" /data/local/tmp/patch_finasu.sh
+  run chmod 755 /data/local/tmp/libksud_launcher /data/local/tmp/ksud.real /data/local/tmp/patch_libksud.sh /data/local/tmp/patch_finasu.sh
+  run "/data/adb/su -c 'sh /data/local/tmp/patch_libksud.sh'"
 }
 
 cmd_exploit() {
@@ -167,9 +180,9 @@ check_version() {
 }
 
 case "${1:-}" in
-  push|exploit|load|su|zygisk|lsposed|znlsp|status|all)
+  push|exploit|load|su|zygisk|lsposed|znlsp|manager|status|all)
     check_version || { echo "版本不一致，已中止，未对手机做任何改动。需要适配请找 Aocaca"; exit 1; }
     "cmd_$1"
     ;;
-  *) echo "usage: $0 {push|exploit|load|su|zygisk|lsposed|znlsp|status|all}"; exit 2 ;;
+  *) echo "usage: $0 {push|exploit|load|su|zygisk|lsposed|znlsp|manager|status|all}"; exit 2 ;;
 esac
