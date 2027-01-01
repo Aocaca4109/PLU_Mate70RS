@@ -6,7 +6,7 @@
 > **版本红线**：本仓库内的内核偏移、符号与预编译产物**仅适配 HUAWEI PLU-AL10（Mate 70 RS，Kirin 9020）HarmonyOS `4.3.0.208` / Linux `5.10.43`**，切勿在其他机型或系统小版本上强行运行。
 
 - **设备**：HUAWEI PLU-AL10（Mate 70 RS，Kirin 9020），HarmonyOS `4.3.0.208`，Linux `5.10.43`，BL 锁定。
-- **性质**：**临时 Root**。每次硬重启后 `kernelsu.ko` 不在，需要重新运行流程并加载模块；`/data` 下的 Manager 补丁、`su` 与模块目录会保留。
+- **性质**：**临时 Root**（基于 `CVE-2026-43499`）。每次硬重启后 `kernelsu.ko` 不在，需要重新运行流程并加载模块；`/data` 下的 Manager 补丁、`su` 与模块目录会保留。
 
 ---
 
@@ -17,7 +17,7 @@
    - 使用 clang 15.0.7 与 208 内核配置准备 kbuild；
    - 通过 `KCFLAGS="-DCONFIG_MPAM=1"` 对齐 PLU `task_struct` 的 8 字节布局差异（`tasks@0x868`、`pid@0x978`、`real_cred@0xb50`、`cred@0xb58`、`comm@0xb68`、`pi_lock@0xc48`、`pi_blocked_on@0xc88` 等编译期静态断言全部通过）；
    - `kernelsu.ko` vermagic 匹配，94 个未定义符号全部命中，CFI typeid 与目标内核一致。
-2. **模块加载路径**：`g182a` 的 root daemon 通过 `__mod` 命令临时将 `sig_enforce`（`0xffffffc01388cf68 + slide`）置 0 → `finit_module` → 恢复。最小探针 `plu_probe.ko` 与 `kernelsu.ko` 均加载通过。
+2. **模块加载路径**：`g182a` 基于 `CVE-2026-43499` 获取内核写权限与 root daemon，再通过 `__mod` 命令临时将 `sig_enforce`（`0xffffffc01388cf68 + slide`）置 0 → `finit_module` → 恢复。最小探针 `plu_probe.ko` 与 `kernelsu.ko` 均加载通过。
 3. **KernelSU Manager v3.3.2（`me.weishu.kernelsu`）激活**：
    - 官方 Manager 通过 `nativeLibraryDir/libksud.so debug su` 启动 root shell；应用进程 seccomp 禁止 reboot magic 握手，早期 glibc 启动器会被 SIGSYS 终止；
    - 将 Manager 的 `libksud.so` 替换为**纯裸 syscall raw launcher**（无 libc，通过 `prctl(0xDEADBEEF, 100, &fd)` 获取 `[ksu_driver]` fd，清除 CLOEXEC 后 `execve` 同目录 `ksud.real`），并将 `ksud.real` 放置于 Manager `lib/arm64/` 同目录；
